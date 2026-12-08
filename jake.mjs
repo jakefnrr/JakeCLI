@@ -50,8 +50,19 @@ function box(top, bottom, rows) {
   lines.push(C.dim + top + C.reset);
   for (const r of rows) {
     const plain = r.replace(/\x1b\[[0-9;]*m/g, "");
-    const vis = [...plain].length;
-    lines.push(C.dim + "│" + C.reset + " " + r + " ".repeat(Math.max(0, inner - vis - 1)) + C.dim + "│" + C.reset);
+    let vis = [...plain].length;
+    let clipped = r;
+    if (vis > inner) {
+      // clip the visible text to fit, preserving ansi codes roughly
+      let count = 0, cut = 0;
+      for (let i = 0; i < r.length; i++) {
+        if (r[i] === "\x1b") { i += r.indexOf("m", i) - i; continue; }
+        if (++count > inner - 1) { cut = i; break; }
+      }
+      clipped = r.slice(0, cut) + C.reset + C.dim + "…" + C.reset;
+      vis = inner;
+    }
+    lines.push(C.dim + "│" + C.reset + " " + clipped + " ".repeat(Math.max(0, inner - vis - 1)) + C.dim + "│" + C.reset);
   }
   lines.push(C.dim + bottom + C.reset);
   return lines.join("\n");
@@ -157,7 +168,7 @@ function banner() {
     "   " + C.dim + "mode: " + C.yellow + agentMode + C.reset + " / " + C.yellow + mode + C.reset);
   rows.push("  " + C.dim + "cwd:   " + C.white + shortPath(cwd) + C.reset);
   rows.push("");
-  rows.push("  " + C.dim + C.yellow + "●" + C.reset + C.dim + " / for commands · /build /plan to switch · /models to pick a brain · jake --yes = auto-approve" + C.reset);
+  rows.push("  " + C.dim + C.yellow + "●" + C.reset + C.dim + " / commands · /build /plan · /models · jake --yes = auto-approve" + C.reset);
   console.log(box(TOP, BOT, rows));
   console.log();
 }
