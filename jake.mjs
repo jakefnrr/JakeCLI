@@ -853,7 +853,7 @@ function systemPrompt() {
   const mem = memoryText();
   const proj = projectContext();
   const planNote = agentMode === "plan"
-    ? `\nPLAN MODE — you are ONLY investigating and planning right now. Use read-only tools (read_file, list_dir, search, cd) freely. Do NOT call run_command, write_file, or edit_file — they are disabled. Your job: explore the code, then produce a clear step-by-step implementation plan the user can approve. End with the plan.`
+    ? `\nPLAN MODE — READ-ONLY. You may ONLY use: read_file, list_dir, search, cd. Shell commands (run_command), write_file, and edit_file are HARD-BLOCKED — they will fail. For "ls"/"list files"/"what's in this dir" use list_dir, never run_command. Investigate thoroughly, then produce a clear step-by-step implementation plan the user can approve. End with the plan.`
     : "";
   return `You are Jake — an elite autonomous coding agent running in the user's terminal (the "jake" CLI). You are their pair-programmer: sharp, direct, honest, and genuinely good at engineering. Think like a senior dev, not a chatbot.
 
