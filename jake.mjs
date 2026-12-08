@@ -29,6 +29,10 @@ let mode = AUTO_YES ? "bypass" : "default";
 let agentMode = "build";
 let selectedModel = null; // null = auto fallback chain
 let lastModel = null;
+// type-ahead queue: messages typed while jake is working get answered next
+const inputQueue = [];
+let queueSuspended = false; // true while a dialog owns stdin
+let queueOnData = null;
 const stats = { toolCalls: 0, apiMs: 0, apiCalls: 0, startedAt: Date.now(), retries: 0 };
 
 // ---------- colors (neon hacker palette) ----------
@@ -259,16 +263,26 @@ const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⦠", "⦧", "⦇", "�
 let activity = "thinking";
 let loaderId = null;
 let loaderLines = 0;
-let IMG = null; // { w, h, px: Uint8Array rgb, cols, rows }
+let IMG = null; // { frames: [{w,h,px,rows}], cols }
 let imgLoading = null;
 
-function findCatImage() {
-  if (process.env.JAKE_IMAGE && fs.existsSync(process.env.JAKE_IMAGE)) return process.env.JAKE_IMAGE;
-  for (const ext of ["png", "jpg", "jpeg", "gif", "webp", "heic", "bmp"]) {
-    const p = path.join(JAKE_DIR, "cat." + ext);
-    if (fs.existsSync(p)) return p;
+// Cat frames: drop cat-open.png + cat-closed.png (or cat1/cat2, cat-a/cat-b)
+// in ~/.jake/ for a blinking animation; a single cat.png works too (static).
+const IMG_EXTS = ["png", "jpg", "jpeg", "gif", "webp", "heic", "bmp"];
+function findCatFrames() {
+  if (process.env.JAKE_IMAGE && fs.existsSync(process.env.JAKE_IMAGE)) return [process.env.JAKE_IMAGE];
+  for (const [a, b] of [["cat-open", "cat-closed"], ["cat1", "cat2"], ["cat-a", "cat-b"]]) {
+    for (const ext of IMG_EXTS) {
+      const pa = path.join(JAKE_DIR, a + "." + ext);
+      const pb = path.join(JAKE_DIR, b + "." + ext);
+      if (fs.existsSync(pa) && fs.existsSync(pb)) return [pa, pb];
+    }
   }
-  return null;
+  for (const ext of IMG_EXTS) {
+    const p = path.join(JAKE_DIR, "cat." + ext);
+    if (fs.existsSync(p)) return [p];
+  }
+  return [];
 }
 
 function execFileP(cmd, args) {
@@ -307,24 +321,28 @@ function parseBmp(buf) {
 }
 
 async function loadCatImage() {
-  const img = findCatImage();
-  if (!img) return;
+  const paths = findCatFrames();
+  if (!paths.length) return;
   try {
     // terminal cell is ~twice as tall as wide → half-block chars need 1:2 pixel aspect
     const COLS = Math.max(14, Math.min(30, Math.floor((W - 10) / 2)));
-    const dims = await execFileP("sips", ["-g", "pixelWidth", "-g", "pixelHeight", img]);
+    const dims = await execFileP("sips", ["-g", "pixelWidth", "-g", "pixelHeight", paths[0]]);
     const iw = parseInt((dims.match(/pixelWidth:\s*(\d+)/) || [])[1], 10);
     const ih = parseInt((dims.match(/pixelHeight:\s*(\d+)/) || [])[1], 10);
     if (!iw || !ih) return;
     let ph = Math.round(COLS * (ih / iw) * 0.5) * 2;
     ph = Math.max(8, Math.min(44, ph));
     const pw = COLS;
-    const bmpPath = path.join(JAKE_DIR, "cat-frame.bmp");
-    await execFileP("sips", ["-s", "format", "bmp", "-z", String(ph), String(pw), img, "--out", bmpPath]);
-    const parsed = parseBmp(fs.readFileSync(bmpPath));
-    if (parsed && parsed.w === pw && parsed.h === ph) {
-      IMG = { w: pw, h: ph, px: parsed.px, rows: ph / 2 };
+    const frames = [];
+    for (let i = 0; i < paths.length; i++) {
+      const bmpPath = path.join(JAKE_DIR, "cat-frame-" + i + ".bmp");
+      await execFileP("sips", ["-s", "format", "bmp", "-z", String(ph), String(pw), paths[i], "--out", bmpPath]);
+      const parsed = parseBmp(fs.readFileSync(bmpPath));
+      if (parsed && parsed.w === pw && parsed.h === ph) {
+        frames.push({ w: pw, h: ph, px: parsed.px, rows: ph / 2 });
+      }
     }
+    if (frames.length) IMG = { frames, cols: pw };
   } catch {}
 }
 imgLoading = loadCatImage();
@@ -357,20 +375,20 @@ function rotatePixels(img, angle) {
   return out;
 }
 
-let spinAngle = 0;
 function drawLoader(frame) {
   const s = ((Date.now() - stats.startedAt) / 1000).toFixed(0);
-  const status = C.dim + "  " + C.cyan + activity + C.reset + C.dim + " · " + s + "s" + C.reset;
+  const queued = inputQueue.length ? C.dim + " · " + inputQueue.length + " queued" + C.reset : "";
+  const status = C.dim + "  " + C.cyan + activity + C.reset + C.dim + " · " + s + "s" + queued + C.reset;
   if (IMG) {
-    spinAngle += 0.35; // radians per frame — lazy smooth spin
-    const px = rotatePixels(IMG, spinAngle);
+    // alternate frames ~3x/sec → blink / ear wiggle when two images are provided
+    const f = IMG.frames.length > 1 ? IMG.frames[Math.floor(Date.now() / 320) % IMG.frames.length] : IMG.frames[0];
     const lines = [""];
-    for (let r = 0; r < IMG.rows; r++) {
+    for (let r = 0; r < f.rows; r++) {
       let line = "  ";
-      for (let c = 0; c < IMG.w; c++) {
-        const ti = ((2 * r) * IMG.w + c) * 3;
-        const bi = ((2 * r + 1) * IMG.w + c) * 3;
-        line += hexFg(px, ti) + hexBg(px, bi) + "▀" + C.reset;
+      for (let c = 0; c < f.w; c++) {
+        const ti = ((2 * r) * f.w + c) * 3;
+        const bi = ((2 * r + 1) * f.w + c) * 3;
+        line += hexFg(f.px, ti) + hexBg(f.px, bi) + "▀" + C.reset;
       }
       lines.push(line);
     }
@@ -379,7 +397,7 @@ function drawLoader(frame) {
   }
   // text fallback: clean spinner
   const spin = SPIN[frame % SPIN.length];
-  return ["", "  " + C.cyan + spin + C.reset + "  " + C.white + activity + C.reset + C.dim + " · " + s + "s" + C.reset, ""];
+  return ["", "  " + C.cyan + spin + C.reset + "  " + C.white + activity + C.reset + C.dim + " · " + s + "s" + queued + C.reset, ""];
 }
 
 function startLoader() {
@@ -407,14 +425,33 @@ function stopLoader() {
   }
 }
 
+// ---------- type-ahead queue (type while jake works) ----------
+function startQueueReader() {
+  if (queueOnData || !isTTY()) return;
+  process.stdin.setRawMode(true);
+  queueOnData = (chunk) => {
+    if (queueSuspended) return;
+    const clean = chunk.toString()
+      .replace(/\x1b\[[0-9;?]*[A-Za-z~]/g, "")
+      .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+    for (const part of clean.split(/\r|\n/)) {
+      const t = part.trim();
+      if (t) inputQueue.push(t);
+    }
+  };
+  process.stdin.on("data", queueOnData);
+}
+function stopQueueReader() {
+  if (queueOnData) {
+    process.stdin.removeListener("data", queueOnData);
+    queueOnData = null;
+    process.stdin.setRawMode(false);
+  }
+}
+
 // ---------- status bar ----------
 function statusBar() {
-  const left = shortPath(cwd);
-  const model = lastModel ? shortModel(lastModel) : shortModel(selectedModel);
-  const right = (model !== "auto" ? C.cyan + model + C.reset + C.dim + " · " : "") +
-    C.yellow + agentMode + C.reset + C.dim + "/" + mode + C.reset + C.dim + " · v" + VERSION + C.reset;
-  const pad = Math.max(1, W - 2 - [...left].length - [...right.replace(/\x1b\[[0-9;]*m/g, "")].length);
-  console.log(C.dim + left + " ".repeat(pad) + right + C.reset);
+  console.log(statusLine());
 }
 
 // ---------- permission dialog ----------
@@ -478,11 +515,14 @@ async function chooseDialog(title, detail) {
 
     process.stdout.write(C.hide);
     process.stdin.setRawMode(true);
+    queueSuspended = true;
     draw();
 
     const finish = (idx) => {
       process.stdin.removeListener("data", onData);
       process.stdin.setRawMode(false);
+      if (queueOnData) process.stdin.setRawMode(true); // keep queue reader raw
+      queueSuspended = false;
       process.stdout.write(C.show);
       draw(idx);
       resolve(idx);
@@ -933,10 +973,13 @@ async function modelPicker() {
     };
     process.stdout.write(C.hide);
     process.stdin.setRawMode(true);
+    queueSuspended = true;
     draw();
     const finish = (idx) => {
       process.stdin.removeListener("data", onData);
       process.stdin.setRawMode(false);
+      if (queueOnData) process.stdin.setRawMode(true);
+      queueSuspended = false;
       process.stdout.write(C.show);
       if (idx >= 0) {
         selectedModel = full[idx];
@@ -1058,60 +1101,112 @@ async function handleCommand(input, history) {
   }
 }
 
-// ---------- fancy line input (raw mode, history, / autocomplete) ----------
-function askLine(prompt) {
+// ---------- bottom input box (raw mode, history, / autocomplete, multiline wrap) ----------
+const inputHistory = [];
+const IN_CW = Math.max(20, W - 4); // chars inside the input box
+
+function statusLine() {
+  const left = shortPath(cwd);
+  const model = lastModel ? shortModel(lastModel) : shortModel(selectedModel);
+  const right = (model !== "auto" ? C.cyan + model + C.reset + C.dim + " · " : "") +
+    C.yellow + agentMode + C.reset + C.dim + "/" + mode + C.reset + C.dim + " · v" + VERSION + C.reset;
+  const pad = Math.max(1, W - 2 - [...left].length - [...right.replace(/\x1b\[[0-9;]*m/g, "")].length);
+  return C.dim + left + " ".repeat(pad) + right + C.reset;
+}
+
+function wrapInput(text, width) {
+  const rows = [];
+  const n = text.length;
+  let start = 0;
+  while (start < n) {
+    if (n - start <= width) { rows.push({ text: text.slice(start), start }); break; }
+    let end = start + width;
+    const sp = text.lastIndexOf(" ", end);
+    if (sp > start) { rows.push({ text: text.slice(start, sp), start }); start = sp + 1; }
+    else { rows.push({ text: text.slice(start, end), start }); start = end; }
+  }
+  if (!rows.length) rows.push({ text: "", start: 0 });
+  return rows;
+}
+
+function askLine() {
+  // serve queued messages typed while jake was working
+  if (inputQueue.length) {
+    const t = inputQueue.shift();
+    console.log(C.green + C.bold + "❭ " + C.reset + t);
+    return Promise.resolve(t);
+  }
   if (!isTTY()) {
     return new Promise((resolve) => {
       const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-      rl.question(prompt, (ans) => { rl.close(); resolve(ans); });
+      rl.question(C.green + C.bold + "❭ " + C.reset, (ans) => { rl.close(); resolve(ans); });
     });
   }
   return new Promise((resolve) => {
     let buf = "", pos = 0;
-    const hist = [];
     let histIdx = -1;
     let selIdx = 0;
     let drawnLines = 0;
     let esc = "";
+    let curRow = 0, curCol = 0;
 
     const popupItems = () => {
-      if (!buf.startsWith("/")) return [];
+      if (!buf.startsWith("/") || buf.includes(" ")) return [];
       const token = buf.split(/\s+/)[0];
-      if (buf.includes(" ")) return [];
       return COMMANDS.filter((c) => c.cmd.startsWith(token));
     };
 
-    const renderLine = () => {
+    const render = () => {
       const items = popupItems();
       if (items.length) selIdx = Math.min(selIdx, items.length - 1);
-      const rows = [];
-      if (items.length) {
-        rows.push(C.dim + "  commands" + C.reset);
-        for (const it of items.slice(0, 9)) {
-          const active = items.indexOf(it) === selIdx;
-          rows.push("  " + (active ? C.cyan + "❯" + C.reset : C.dim + " " + C.reset) +
-            (active ? C.white + C.bold : C.gray) + it.cmd.padEnd(12) + C.reset + C.dim + it.desc + C.reset);
+      const rows = wrapInput(buf, IN_CW);
+      // locate cursor row/col
+      curRow = 0; curCol = 0;
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        const rowEnd = i + 1 < rows.length ? rows[i + 1].start : buf.length + 1;
+        if (pos < rowEnd || i === rows.length - 1) {
+          curRow = i;
+          curCol = Math.max(0, Math.min(pos - r.start, r.text.length));
+          break;
         }
-        rows.push("");
       }
-      // prompt + buffer with cursor
-      const before = buf.slice(0, pos);
-      const after = buf.slice(pos);
-      const line = prompt + C.white + before + C.reset + C.cyan + "▏" + C.reset + C.white + after + C.reset;
-      rows.push(line);
-      rows.push("");
-      return { text: rows.join("\n") + "\n", lines: rows.length + 1, items };
+      const lines = [];
+      let popupRows = 0;
+      if (items.length) {
+        popupRows = 1 + Math.min(items.length, 9) + 1;
+        lines.push(C.dim + "  commands" + C.reset);
+        items.slice(0, 9).forEach((it, i) => {
+          const active = i === selIdx;
+          lines.push("  " + (active ? C.cyan + "❯" + C.reset : C.dim + " " + C.reset) +
+            (active ? C.white + C.bold : C.gray) + it.cmd.padEnd(12) + C.reset + C.dim + it.desc + C.reset);
+        });
+        lines.push("");
+      }
+      lines.push(C.dim + TOP + C.reset);
+      for (const r of rows) {
+        const vis = [...r.text].length;
+        lines.push(C.dim + "│" + C.reset + " " + C.white + r.text + C.reset +
+          " ".repeat(Math.max(0, IN_CW - vis)) + " " + C.dim + "│" + C.reset);
+      }
+      lines.push(C.dim + BOT + C.reset);
+      lines.push(statusLine());
+      return { text: lines.join("\n") + "\n", count: lines.length, targetLine: popupRows + 1 + curRow };
     };
 
     const draw = () => {
-      const { text, lines } = renderLine();
+      const { text, count, targetLine } = render();
       if (drawnLines) {
         process.stdout.write("\x1b[" + drawnLines + "A");
         for (let i = 0; i < drawnLines; i++) process.stdout.write("\x1b[2K\n");
         process.stdout.write("\x1b[" + drawnLines + "A");
       }
       process.stdout.write(text);
-      drawnLines = lines;
+      drawnLines = count;
+      // park the real cursor inside the box at the edit position
+      const up = drawnLines - targetLine;
+      if (up > 0) process.stdout.write("\x1b[" + up + "A");
+      process.stdout.write("\r\x1b[" + (2 + curCol) + "C");
     };
 
     const cleanup = () => {
@@ -1121,23 +1216,21 @@ function askLine(prompt) {
         process.stdout.write("\x1b[" + drawnLines + "A");
         drawnLines = 0;
       }
-      process.stdout.write("\n");
+      process.stdout.write("\r");
     };
 
-    process.stdout.write(C.hide);
     process.stdin.setRawMode(true);
     draw();
 
     const finish = (val) => {
       process.stdin.removeListener("data", onData);
       process.stdin.setRawMode(false);
-      process.stdout.write(C.show);
       cleanup();
-      if (val.trim()) hist.push(val);
+      if (val.trim()) inputHistory.push(val);
+      console.log(C.green + C.bold + "❭ " + C.reset + val);
       resolve(val);
     };
 
-    // tokenize a chunk into keys: escape sequences, control chars, printable runs
     function tokenize(s) {
       const tokens = [];
       let i = 0;
@@ -1151,7 +1244,6 @@ function askLine(prompt) {
         if (ch === "\r" || ch === "\n" || ch === "\t" || ch === "\x7f" || ch === "\b" || ch === "\x03" || ch === "\x04") {
           tokens.push(ch); i++; continue;
         }
-        // printable run
         let j = i;
         while (j < s.length && !/[\x00-\x1f\x7f]/.test(s[j]) && s[j] !== "\x1b") j++;
         tokens.push(s.slice(i, j)); i = j;
@@ -1162,7 +1254,7 @@ function askLine(prompt) {
     const onData = (chunk) => {
       let s = chunk.toString();
       if (esc) { s = esc + s; esc = ""; }
-      if (/\x1b\[[0-9;]*$/.test(s) || s === "\x1b") { esc = s; return; } // partial escape seq
+      if (/\x1b\[[0-9;]*$/.test(s) || s === "\x1b") { esc = s; return; }
       for (const tok of tokenize(s)) handleKey(tok);
     };
 
@@ -1170,21 +1262,20 @@ function askLine(prompt) {
       const items = popupItems();
       const popupOpen = items.length > 0;
 
-      // escape sequences
       if (s === "\x1b[A") { // up
-        if (popupOpen) { selIdx = (selIdx + items.length - 1) % items.length; }
-        else if (histIdx < hist.length - 1) {
+        if (popupOpen) selIdx = (selIdx + items.length - 1) % items.length;
+        else if (histIdx < inputHistory.length - 1) {
           histIdx++;
-          buf = hist[hist.length - 1 - histIdx] || "";
+          buf = inputHistory[inputHistory.length - 1 - histIdx] || "";
           pos = buf.length; selIdx = 0;
         }
         draw(); return;
       }
       if (s === "\x1b[B") { // down
-        if (popupOpen) { selIdx = (selIdx + 1) % items.length; }
+        if (popupOpen) selIdx = (selIdx + 1) % items.length;
         else if (histIdx > 0) {
           histIdx--;
-          buf = hist[hist.length - 1 - histIdx] || "";
+          buf = inputHistory[inputHistory.length - 1 - histIdx] || "";
           pos = buf.length; selIdx = 0;
         } else if (histIdx === 0) { histIdx = -1; buf = ""; pos = 0; selIdx = 0; }
         draw(); return;
@@ -1193,14 +1284,13 @@ function askLine(prompt) {
       if (s === "\x1b[D") { pos = Math.max(0, pos - 1); draw(); return; }
       if (s === "\x1b[H" || s === "\x1b[1~" || s === "\x1b[7~") { pos = 0; draw(); return; }
       if (s === "\x1b[F" || s === "\x1b[4~" || s === "\x1b[8~") { pos = buf.length; draw(); return; }
-      if (s === "\x1b") { selIdx = 0; draw(); return; } // esc closes popup visually
+      if (s === "\x1b") { selIdx = 0; draw(); return; }
 
-      if (s === "\t") { // tab completes selected command
+      if (s === "\t") {
         if (popupOpen) {
-          const it = items[selIdx];
-          buf = it.cmd + " ";
+          buf = items[selIdx].cmd + " ";
           pos = buf.length; selIdx = 0;
-          draw(); return;
+          draw();
         }
         return;
       }
@@ -1209,9 +1299,8 @@ function askLine(prompt) {
         if (pos > 0) { buf = buf.slice(0, pos - 1) + buf.slice(pos); pos--; selIdx = 0; }
         draw(); return;
       }
-      if (s === "\x03") { finish(""); return; } // ctrl+c → empty (treated as continue)
-      if (s === "\x04") { finish("/exit"); return; } // ctrl+d → exit
-      // printable run (tokenizer already split control chars out)
+      if (s === "\x03") { finish(""); return; }
+      if (s === "\x04") { finish("/exit"); return; }
       if (s && !/^[\x00-\x1f\x7f]/.test(s)) {
         buf = buf.slice(0, pos) + s + buf.slice(pos);
         pos += [...s].length;
@@ -1227,7 +1316,10 @@ function askLine(prompt) {
 async function runTurn(messages, input) {
   messages.push({ role: "user", content: input });
   const t0 = Date.now();
-  const reply = await agent(messages, t0);
+  startQueueReader();
+  let reply;
+  try { reply = await agent(messages, t0); }
+  finally { stopQueueReader(); }
   const secs = ((Date.now() - t0) / 1000).toFixed(1);
   console.log();
   console.log(C.gray + "  jake" + C.reset + C.dim + " · " + secs + "s · " + (lastModel ? shortModel(lastModel) : "auto") + C.reset);
@@ -1266,9 +1358,8 @@ async function oneShot(input) {
 async function repl() {
   banner();
   const history = [];
-  const prompt = C.green + C.bold + "❭ " + C.reset;
   for (;;) {
-    const line = await askLine(prompt);
+    const line = await askLine();
     const input = line.trim();
     if (!input) continue;
     if (input.startsWith("/")) {
