@@ -501,7 +501,7 @@ async function chooseDialog(title, detail) {
     let sel = 0;
     const n = PERM_OPTIONS.length;
     const H = permBoxRows(0, null, title, detail).length + 2;
-    let drawn = false;
+    let drawn = false, first = true;
 
     const draw = (finalIdx) => {
       if (drawn) {
@@ -509,7 +509,8 @@ async function chooseDialog(title, detail) {
         for (let i = 0; i < H; i++) process.stdout.write("\x1b[2K\n");
         process.stdout.write("\x1b[" + H + "A");
       }
-      process.stdout.write("\n" + box(TOP, BOT, permBoxRows(sel, finalIdx, title, detail)) + "\n");
+      process.stdout.write((first ? "\n" : "") + box(TOP, BOT, permBoxRows(sel, finalIdx, title, detail)) + "\n");
+      first = false;
       drawn = true;
     };
 
@@ -556,6 +557,73 @@ async function approve(name, args) {
     return true;
   }
   return idx === 0;
+}
+
+// generic boxed choice dialog: options = [{label, hint}], returns index or -1 (esc)
+function choiceDialog(title, options, defaultIdx = 0) {
+  if (!isTTY()) return Promise.resolve(defaultIdx);
+  return new Promise((resolve) => {
+    let sel = defaultIdx;
+    const n = options.length;
+    const rows = () => {
+      const r = ["  " + C.yellow + C.bold + title + C.reset, ""];
+      options.forEach((o, i) => {
+        const active = i === sel;
+        const ptr = active ? C.cyan + "●" + C.reset : C.dim + " " + C.reset;
+        r.push("  " + ptr + " " + C.dim + (i + 1) + "." + C.reset + "  " +
+          (active ? C.white + C.bold : C.gray) + o.label + C.reset +
+          (o.hint ? C.dim + "   — " + o.hint + C.reset : ""));
+      });
+      r.push("");
+      r.push("  " + C.dim + "↑↓/jk select · enter confirm · esc cancel" + C.reset);
+      return r;
+    };
+    const H = rows().length + 2;
+    let drawn = false, first = true;
+    const draw = () => {
+      if (drawn) {
+        process.stdout.write("\x1b[" + H + "A");
+        for (let i = 0; i < H; i++) process.stdout.write("\x1b[2K\n");
+        process.stdout.write("\x1b[" + H + "A");
+      }
+      process.stdout.write((first ? "\n" : "") + box(TOP, BOT, rows()) + "\n");
+      first = false;
+      drawn = true;
+    };
+    process.stdout.write(C.hide);
+    process.stdin.setRawMode(true);
+    queueSuspended = true;
+    draw();
+    const finish = (idx) => {
+      process.stdin.removeListener("data", onData);
+      process.stdin.setRawMode(false);
+      if (queueOnData) process.stdin.setRawMode(true);
+      queueSuspended = false;
+      process.stdout.write(C.show);
+      draw();
+      resolve(idx);
+    };
+    const onData = (chunk) => {
+      const s = chunk.toString();
+      if (s === "\x1b") return finish(-1);
+      if (s.includes("\x1b[B") || s === "j") sel = (sel + 1) % n;
+      else if (s.includes("\x1b[A") || s === "k") sel = (sel + n - 1) % n;
+      else if (s === "\r" || s === "\n") return finish(sel);
+      else if (s === "1" || s === "y" || s === "Y") return finish(0);
+      else if (s === "2" || s === "n" || s === "N") return finish(1);
+      else return;
+      draw();
+    };
+    process.stdin.on("data", onData);
+  });
+}
+
+async function confirmQuit() {
+  const idx = await choiceDialog("⚠  Are you sure you want to quit?", [
+    { label: "Yes, quit", hint: "exit jake" },
+    { label: "No, keep going", hint: "back to what you were doing" },
+  ], 0);
+  return idx === 0; // true = really quit
 }
 
 // ---------- tools ----------
@@ -1007,14 +1075,15 @@ async function modelPicker() {
       return r;
     };
     const H = rows().length + 2;
-    let drawn = false;
+    let drawn = false, first = true;
     const draw = (final) => {
       if (drawn) {
         process.stdout.write("\x1b[" + H + "A");
         for (let i = 0; i < H; i++) process.stdout.write("\x1b[2K\n");
         process.stdout.write("\x1b[" + H + "A");
       }
-      process.stdout.write("\n" + box(TOP, BOT, rows()) + "\n");
+      process.stdout.write((first ? "\n" : "") + box(TOP, BOT, rows()) + "\n");
+      first = false;
       drawn = true;
     };
     process.stdout.write(C.hide);
@@ -1097,7 +1166,8 @@ async function handleCommand(input, history) {
       agentMode = "build";
       console.log(C.dim + "  new chat — history cleared, permissions reset to default" + C.reset);
       return true;
-    case "/exit": case "/quit": case "/q": return false;
+    case "/exit": case "/quit": case "/q":
+      return !(await confirmQuit()); // false = quit, true = stay
     case "/build": agentMode = "build"; console.log(C.dim + "  mode → " + C.green + "build" + C.reset + C.dim + " (full tool access)" + C.reset); return true;
     case "/plan": agentMode = "plan"; console.log(C.dim + "  mode → " + C.yellow + "plan" + C.reset + C.dim + " (read-only — jake investigates and plans)" + C.reset); return true;
     case "/mode":
