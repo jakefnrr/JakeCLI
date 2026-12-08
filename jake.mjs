@@ -563,21 +563,42 @@ function resolvePath(p) {
   return path.isAbsolute(p) ? p : path.resolve(cwd, p);
 }
 
+// line-diff stat via git (--no-index), e.g. "+12 -3"
+async function diffStat(oldText, newText) {
+  try {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jake-diff-"));
+    const a = path.join(dir, "a"), b = path.join(dir, "b");
+    fs.writeFileSync(a, oldText ?? "");
+    fs.writeFileSync(b, newText ?? "");
+    let out = "";
+    try {
+      const r = await execAsync(`git diff --no-index --numstat "${a}" "${b}"`, { timeout: 10000 });
+      out = r.stdout;
+    } catch (e) { out = e.stdout || ""; }
+    fs.rmSync(dir, { recursive: true, force: true });
+    const m = out.trim().match(/^(\d+)\s+(\d+)/m);
+    if (!m) return oldText == null ? `+${String(newText ?? "").split("\n").length}` : "";
+    const add = +m[1], del = +m[2];
+    return (add || del) ? `+${add} -${del}` : "";
+  } catch { return ""; }
+}
+
 const READ_ONLY = new Set(["read_file", "list_dir", "search", "cd"]);
 const PLAN_BLOCKED = new Set(["write_file", "edit_file", "run_command"]);
 
+// tools return { text, stat } — stat = { verb, target, diff? } for the ✓ line
 const TOOLS = {
   async run_command({ command }) {
-    if (!command || typeof command !== "string") return "error: missing command";
+    if (!command || typeof command !== "string") return { text: "error: missing command" };
     try {
       const { stdout, stderr } = await execAsync(command, {
         cwd, timeout: 180000, maxBuffer: 1024 * 1024 * 4, env: { ...process.env },
       });
       const out = [stdout, stderr].filter(Boolean).join("\n").trim();
-      return out ? out.slice(0, 12000) : "(no output)";
+      return { text: out ? out.slice(0, 12000) : "(no output)", stat: { verb: "ran", target: command } };
     } catch (e) {
       const out = [e.stdout, e.stderr, e.message].filter(Boolean).join("\n").trim();
-      return "command failed (exit " + (e.code ?? "?") + "):\n" + out.slice(0, 12000);
+      return { text: "command failed (exit " + (e.code ?? "?") + "):\n" + out.slice(0, 12000), stat: { verb: "ran", target: command } };
     }
   },
 
@@ -585,48 +606,55 @@ const TOOLS = {
     try {
       const full = resolvePath(p);
       const st = fs.statSync(full);
-      if (st.isDirectory()) return "error: " + p + " is a directory — use list_dir or search";
-      if (st.size > 512 * 1024) return "error: file too large (>512KB)";
-      return fs.readFileSync(full, "utf8").slice(0, 60000);
-    } catch (e) { return "error: " + e.message; }
+      if (st.isDirectory()) return { text: "error: " + p + " is a directory — use list_dir or search" };
+      if (st.size > 512 * 1024) return { text: "error: file too large (>512KB)" };
+      return { text: fs.readFileSync(full, "utf8").slice(0, 60000), stat: { verb: "read", target: shortPath(full) } };
+    } catch (e) { return { text: "error: " + e.message }; }
   },
 
   async write_file({ path: p, content }) {
     try {
-      if (typeof content !== "string") return "error: content must be a string";
+      if (typeof content !== "string") return { text: "error: content must be a string" };
       const full = resolvePath(p);
       fs.mkdirSync(path.dirname(full), { recursive: true });
+      let oldText = null;
+      try { oldText = fs.readFileSync(full, "utf8"); } catch {}
       fs.writeFileSync(full, content);
-      return "wrote " + full + " (" + content.length + " bytes)";
-    } catch (e) { return "error: " + e.message; }
+      const diff = await diffStat(oldText, content);
+      const verb = oldText == null ? "wrote" : "updated";
+      return { text: verb + " " + full + " (" + content.length + " bytes)", stat: { verb, target: shortPath(full), diff } };
+    } catch (e) { return { text: "error: " + e.message }; }
   },
 
   async edit_file({ path: p, old_string, new_string }) {
     try {
       if (typeof old_string !== "string" || typeof new_string !== "string" || !old_string) {
-        return "error: old_string (non-empty) and new_string are required";
+        return { text: "error: old_string (non-empty) and new_string are required" };
       }
       const full = resolvePath(p);
       const orig = fs.readFileSync(full, "utf8");
       const count = orig.split(old_string).length - 1;
-      if (count === 0) return "error: old_string not found in " + p;
-      if (count > 1) return "error: old_string matches " + count + " times — be more specific";
-      fs.writeFileSync(full, orig.replace(old_string, new_string));
-      return "edited " + full;
-    } catch (e) { return "error: " + e.message; }
+      if (count === 0) return { text: "error: old_string not found in " + p };
+      if (count > 1) return { text: "error: old_string matches " + count + " times — be more specific" };
+      const updated = orig.replace(old_string, new_string);
+      fs.writeFileSync(full, updated);
+      const diff = await diffStat(orig, updated);
+      return { text: "edited " + full, stat: { verb: "edited", target: shortPath(full), diff } };
+    } catch (e) { return { text: "error: " + e.message }; }
   },
 
   async list_dir({ path: p }) {
     try {
       const full = resolvePath(p || ".");
       const entries = fs.readdirSync(full, { withFileTypes: true });
-      return entries.map((e) => (e.isDirectory() ? e.name + "/" : e.name)).sort().join("\n").slice(0, 12000) || "(empty)";
-    } catch (e) { return "error: " + e.message; }
+      const txt = entries.map((e) => (e.isDirectory() ? e.name + "/" : e.name)).sort().join("\n").slice(0, 12000) || "(empty)";
+      return { text: txt, stat: { verb: "listed", target: shortPath(full) } };
+    } catch (e) { return { text: "error: " + e.message }; }
   },
 
   async search({ pattern, path: p }) {
     try {
-      if (!pattern) return "error: missing pattern";
+      if (!pattern) return { text: "error: missing pattern" };
       const root = resolvePath(p || ".");
       const re = new RegExp(pattern, "i");
       const hits = [];
@@ -651,18 +679,18 @@ const TOOLS = {
           }
         }
       }
-      return hits.length ? hits.join("\n").slice(0, 16000) : "no matches";
-    } catch (e) { return "error: " + e.message; }
+      return { text: hits.length ? hits.join("\n").slice(0, 16000) : "no matches", stat: { verb: "searched", target: JSON.stringify(pattern) } };
+    } catch (e) { return { text: "error: " + e.message }; }
   },
 
   async cd({ path: p }) {
     try {
       const full = resolvePath(p || os.homedir());
-      if (!fs.statSync(full).isDirectory()) return "error: not a directory: " + p;
+      if (!fs.statSync(full).isDirectory()) return { text: "error: not a directory: " + p };
       cwd = full;
       process.chdir(full);
-      return "now in " + cwd;
-    } catch (e) { return "error: " + e.message; }
+      return { text: "now in " + cwd, stat: { verb: "cd", target: shortPath(cwd) } };
+    } catch (e) { return { text: "error: " + e.message }; }
   },
 };
 
@@ -741,7 +769,7 @@ HOW TO WORK:
 - Multiple <tool> lines per reply are allowed for independent actions — batch them.
 - On tool errors: read the error, adjust, retry differently. Never give up or apologize.
 - Keep the user informed: ONE short sentence before a batch of actions describing what you're doing, then a concise summary when done. Don't narrate every call.
-- The user may make typos — infer intent from context instead of asking for clarification on obvious cases.
+- The user types fast and makes LOTS of typos (split words like "th erest", missing letters, wrong words) — ALWAYS infer intent from context and never ask for clarification on obvious cases. If a request is ambiguous even after guessing, make your best guess and say what you assumed.
 - Match the user's language. Be concise — this is a terminal. Markdown ok; use code fences for code.
 - Never run destructive commands (rm -rf, git reset --hard, dropping data) unless the user explicitly asked for that exact thing.
 - MEMORY: only use saved memories when directly relevant to the current request. If the user shares a durable fact about themselves (name, projects, preferences), save it by ending a reply with <memory>the fact</memory> on its own line. Only stable facts, not task details.
@@ -804,16 +832,29 @@ async function callAgent(messages) {
   }
 }
 
+function argDisplay(name, a) {
+  a = a || {};
+  switch (name) {
+    case "run_command": return String(a.command || "");
+    case "read_file": case "write_file": case "edit_file": return shortPath(resolvePath(a.path || ""));
+    case "list_dir": return shortPath(resolvePath(a.path || "."));
+    case "search": return JSON.stringify(a.pattern || "");
+    case "cd": return a.path || "~";
+    default: return JSON.stringify(a).slice(0, 60);
+  }
+}
+
 function toolLabel(name, args) {
   const a = args || {};
+  const t = argDisplay(name, a);
   switch (name) {
-    case "run_command": return "running: " + String(a.command || "").slice(0, 48);
-    case "read_file": return "reading " + shortPath(resolvePath(a.path || ""));
-    case "write_file": return "writing " + shortPath(resolvePath(a.path || ""));
-    case "edit_file": return "editing " + shortPath(resolvePath(a.path || ""));
-    case "list_dir": return "listing " + shortPath(resolvePath(a.path || "."));
-    case "search": return "searching for " + JSON.stringify(a.pattern || "");
-    case "cd": return "cd → " + (a.path || "~");
+    case "run_command": return "running: " + t.slice(0, 48);
+    case "read_file": return "reading " + t;
+    case "write_file": return "writing " + t;
+    case "edit_file": return "editing " + t;
+    case "list_dir": return "listing " + t;
+    case "search": return "searching " + t;
+    case "cd": return "cd → " + t;
     default: return name;
   }
 }
@@ -859,7 +900,7 @@ async function agent(messages, t0) {
     const results = [];
     for (const call of calls) {
       const tool = TOOLS[call.name];
-      const argStr = JSON.stringify(call.args || {}).slice(0, 90);
+      const argStr = argDisplay(call.name, call.args);
       stats.toolCalls++;
       if (!tool) {
         console.log(C.dim + "  ✗ " + call.name + C.reset + C.gray + " unknown tool" + C.reset);
@@ -881,23 +922,28 @@ async function agent(messages, t0) {
       }
       activity = toolLabel(call.name, call.args);
       const t1 = Date.now();
-      const pending = "\n" + C.dim + "  ▸ " + C.cyan + call.name + C.dim + " " + argStr + C.reset;
+      const pending = "\n" + C.dim + "  ▸ " + C.cyan + activity + C.reset;
       process.stdout.write(pending);
       let spinFrame = 0;
       const spinId = setInterval(() => {
         const s = ((Date.now() - t1) / 1000).toFixed(0);
         process.stdout.write("\r\x1b[2K" + C.dim + "  " + C.yellow + SPIN[spinFrame++ % SPIN.length] + C.reset +
-          " " + C.cyan + call.name + C.dim + " " + argStr + C.gray + "  · " + s + "s" + C.reset);
+          " " + C.cyan + activity + C.gray + "  · " + s + "s" + C.reset);
       }, 120);
-      let out, failed = false;
-      try { out = await tool(call.args || {}); }
-      catch (e) { out = "error: " + e.message; failed = true; }
+      let res2, failed = false;
+      try { res2 = await tool(call.args || {}); }
+      catch (e) { res2 = { text: "error: " + e.message }; failed = true; }
+      const out = typeof res2 === "string" ? res2 : res2.text;
+      const stat = (res2 && res2.stat) || { verb: call.name, target: argStr };
+      if (String(out).startsWith("error:")) failed = true;
       clearInterval(spinId);
       const secs = ((Date.now() - t1) / 1000).toFixed(1);
       process.stdout.write("\r\x1b[2K");
+      const diffPart = stat.diff ? C.green + " " + stat.diff + C.reset + C.dim : "";
       console.log(
-        (failed ? C.red + "  ✗ " : C.green + "  ✓ ") + C.cyan + call.name + C.reset +
-        C.dim + " " + argStr + C.gray + "  (" + secs + "s)" + C.reset
+        (failed ? C.red + "  ✗ " : C.green + "  ✓ ") + C.reset +
+        C.white + stat.verb + C.reset + C.dim + " " + stat.target + C.reset + diffPart +
+        C.gray + "  (" + secs + "s)" + C.reset
       );
       results.push("[" + call.name + "]\n" + String(out));
     }
@@ -1016,13 +1062,41 @@ function showHelp() {
   console.log();
 }
 
+// levenshtein distance for fuzzy command matching
+function editDist(a, b) {
+  const m = a.length, n = b.length;
+  if (!m) return n; if (!n) return m;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = cur;
+  }
+  return prev[n];
+}
+function closestCommand(cmd) {
+  let best = null, bestD = 99;
+  for (const c of COMMANDS) {
+    const d = editDist(cmd, c.cmd);
+    if (d < bestD) { bestD = d; best = c.cmd; }
+  }
+  return bestD <= 2 ? best : null;
+}
+
 async function handleCommand(input, history) {
   const [cmd, ...rest] = input.split(/\s+/);
   const arg = rest.join(" ");
   const lower = cmd.toLowerCase();
   switch (lower) {
     case "/help": showHelp(); return true;
-    case "/clear": history.length = 0; console.log(C.dim + "  history cleared" + C.reset); return true;
+    case "/clear":
+      history.length = 0;
+      mode = AUTO_YES ? "bypass" : "default"; // new chat = fresh permissions
+      agentMode = "build";
+      console.log(C.dim + "  new chat — history cleared, permissions reset to default" + C.reset);
+      return true;
     case "/exit": case "/quit": case "/q": return false;
     case "/build": agentMode = "build"; console.log(C.dim + "  mode → " + C.green + "build" + C.reset + C.dim + " (full tool access)" + C.reset); return true;
     case "/plan": agentMode = "plan"; console.log(C.dim + "  mode → " + C.yellow + "plan" + C.reset + C.dim + " (read-only — jake investigates and plans)" + C.reset); return true;
@@ -1036,7 +1110,8 @@ async function handleCommand(input, history) {
       return true;
     case "/models": await modelPicker(); return true;
     case "/model":
-      if (arg === "auto" || !arg) selectedModel = null;
+      if (!arg) { await modelPicker(); return true; }
+      if (arg === "auto") selectedModel = null;
       else selectedModel = arg;
       saveConfig({ ...loadConfig(), model: selectedModel });
       console.log(C.dim + "  model → " + C.cyan + (selectedModel || "auto") + C.reset);
@@ -1095,9 +1170,13 @@ async function handleCommand(input, history) {
       console.log("\n" + C.dim + "  theme → " + C.cyan + next + C.reset + C.dim + "  (themes: " + THEME_NAMES.join(", ") + ")" + C.reset + "\n");
       return true;
     }
-    default:
-      console.log(C.red + "  unknown command: " + cmd + " — try /help" + C.reset);
+    default: {
+      // typo tolerance: suggest the closest command
+      const sug = closestCommand(lower);
+      console.log(C.red + "  unknown command: " + cmd + C.reset +
+        (sug ? C.dim + " — did you mean " + C.cyan + sug + C.reset + "?" : C.dim + " — try /help" + C.reset));
       return true;
+    }
   }
 }
 
@@ -1316,13 +1395,16 @@ function askLine() {
 async function runTurn(messages, input) {
   messages.push({ role: "user", content: input });
   const t0 = Date.now();
+  const tc0 = stats.toolCalls;
   startQueueReader();
   let reply;
   try { reply = await agent(messages, t0); }
   finally { stopQueueReader(); }
   const secs = ((Date.now() - t0) / 1000).toFixed(1);
+  const didWork = stats.toolCalls > tc0;
   console.log();
-  console.log(C.gray + "  jake" + C.reset + C.dim + " · " + secs + "s · " + (lastModel ? shortModel(lastModel) : "auto") + C.reset);
+  console.log(C.gray + "  jake" + C.reset + C.dim + " · " + secs + "s · " + (lastModel ? shortModel(lastModel) : "auto") +
+    (didWork ? C.green + " · done" + C.reset : "") + C.reset);
   console.log(fmt(reply));
   console.log();
   statusBar();
