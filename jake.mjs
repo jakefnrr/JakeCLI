@@ -48,6 +48,11 @@ let lastModel = null;
 // type-ahead queue: messages typed while jake is working get answered next
 const inputQueue = [];
 let queueSuspended = false; // true while a dialog owns stdin
+// live-turn interjection: messages sent while jake works go straight into
+// the running conversation and abort the in-flight API call
+let liveMessages = null;
+let fetchCtl = null;   // { ac, userAbort } of the current API call
+let retryWake = null;  // resolves an in-progress backoff sleep early
 const stats = { toolCalls: 0, apiMs: 0, apiCalls: 0, startedAt: Date.now(), retries: 0 };
 
 // ---------- colors (neon hacker palette) ----------
@@ -877,6 +882,11 @@ HOW TO WORK:
 - Keep the user informed: ONE short sentence before a batch of actions describing what you're doing, then a concise summary when done. Don't narrate every call.
 - The user types fast and makes LOTS of typos (split words like "th erest", missing letters, wrong words) — ALWAYS infer intent from context and never ask for clarification on obvious cases. If a request is ambiguous even after guessing, make your best guess and say what you assumed.
 - Match the user's language. Be concise — this is a terminal. Markdown ok; use code fences for code.
+- FORMATTING — answers should look clean in a terminal:
+  - Lists (files, steps, options): ONE item per line, never comma-separated inline.
+  - Short intro line → blank line → the list → blank line → a one-line wrap-up naming the path/thing.
+  - Example — "list files here" → "here are all the files:" ⏎ index.html ⏎ main.js ⏎ style.css ⏎ ⏎ "that's everything in ~/Desktop/AllCode"
+  - No headers, no tables, no fluff — just the answer, nicely spaced.
 - Never run destructive commands (rm -rf, git reset --hard, dropping data) unless the user explicitly asked for that exact thing.
 - MEMORY: only use saved memories when directly relevant to the current request. If the user shares a durable fact about themselves (name, projects, preferences), save it by ending a reply with <memory>the fact</memory> on its own line. Only stable facts, not task details.
 - When finished, reply normally with NO tool tags.` +
@@ -892,6 +902,8 @@ async function fetchAgent(messages, retriesLeft) {
   };
   if (selectedModel) body.model = selectedModel;
   const ac = new AbortController();
+  const ctl = { ac, userAbort: false };
+  fetchCtl = ctl;
   const timer = setTimeout(() => ac.abort(), 150000);
   try {
     const r = await fetch(AGENT_URL, {
@@ -913,6 +925,22 @@ async function fetchAgent(messages, retriesLeft) {
   }
 }
 
+// user typed a message while jake is mid-task: inject it into the live
+// conversation, abort the in-flight call, and skip any backoff sleep
+function interruptAgent(text) {
+  if (!liveMessages) return false;
+  liveMessages.push({
+    role: "user",
+    content: "[the user sent this while you were working — read it now and adjust what you're doing]: " + text,
+  });
+  if (fetchCtl && fetchCtl.ac) {
+    fetchCtl.userAbort = true;
+    try { fetchCtl.ac.abort(); } catch {}
+  }
+  if (retryWake) { try { retryWake(); } catch {} }
+  return true;
+}
+
 // Retries with exponential backoff — keeps working through rate limits / busy models.
 async function callAgent(messages) {
   let delay = 2000;
@@ -923,6 +951,9 @@ async function callAgent(messages) {
       stats.retries += attempt - 1;
       return res;
     } catch (e) {
+      if (e.name === "AbortError" && fetchCtl && fetchCtl.userAbort) {
+        return { interrupted: true }; // user interjected — re-call with their message
+      }
       const retryable = e.retryable !== false; // retry everything except hard 4xx
       if (!retryable || attempt === MAX_RETRIES) {
         return { error: e.message, fatal: true };
@@ -931,7 +962,10 @@ async function callAgent(messages) {
       setActivity("rate limited — cooling down");
       emit("\n" + C.dim + "  ⟳ " + C.yellow + (e.status === 429 ? "rate limited" : "all models busy") + C.reset +
         C.dim + " — retry " + attempt + "/" + MAX_RETRIES + " in " + (delay / 1000) + "s…" + C.reset);
-      await new Promise((r) => setTimeout(r, delay));
+      await new Promise((r) => {
+        const t = setTimeout(() => { retryWake = null; r(); }, delay);
+        retryWake = () => { clearTimeout(t); retryWake = null; r(); };
+      });
       delay = Math.min(delay * 1.8, 45000);
       setActivity("thinking");
     }
@@ -971,6 +1005,8 @@ async function agent(messages, t0) {
     const apiStart = Date.now();
     const res = await callAgent(messages);
     stats.apiMs += Date.now() - apiStart;
+
+    if (res && res.interrupted) { setActivity("thinking"); round--; continue; } // user spoke mid-flight — don't burn a round
 
     if (res.error) {
       return "⚠ " + C.red + "API error: " + res.error + C.reset + "\n" +
@@ -1361,22 +1397,21 @@ const inputHistory = [];
 let pendingInput = ""; // text preserved when jake finishes working
 
 function statusLine() {
-  const left = shortPath(cwd);
-  const mk = (m) => {
-    const right = (m && m !== "auto"
-      ? C.cyan + m + C.reset + C.dim + " · "
-      : "") +
-      C.yellow + agentMode + C.reset + C.dim + "/" + mode + C.reset +
-      C.dim + " · v" + VERSION + C.reset;
-    return { right, rv: visLen(right) };
-  };
-  const lv = [...left].length;
-  // show the exact model id; fall back to the compact name, then auto, if space is tight
-  let r = mk(lastModel || selectedModel);
-  if (lv + 1 + r.rv > W - 2 && (lastModel || selectedModel)) r = mk(shortModel(lastModel || selectedModel));
-  if (lv + 1 + r.rv > W - 2) r = mk(null);
-  const pad = Math.max(1, W - 2 - lv - r.rv);
-  return C.dim + left + " ".repeat(pad) + r.right + C.reset;
+  const budget = W - 2;
+  const tail = () => C.yellow + agentMode + C.reset + C.dim + "/" + mode + C.reset +
+    C.dim + " · v" + VERSION + C.reset;
+  const withModel = (m) => (m ? C.cyan + m + C.reset + C.dim + " · " : "") + tail();
+  // exact model id first, compact name if tight, drop it only on tiny screens
+  let m = lastModel || selectedModel || null;
+  let right = withModel(m), rv = visLen(right);
+  if (rv + 8 > budget && m) { m = shortModel(m); right = withModel(m); rv = visLen(right); }
+  if (rv + 6 > budget) { right = tail(); rv = visLen(right); }
+  // cwd gives way first — the model stays visible
+  const avail = Math.max(4, budget - rv - 1);
+  let left = shortPath(cwd);
+  if ([...left].length > avail) left = "…" + [...left].slice(-(avail - 1)).join("");
+  const pad = Math.max(1, budget - [...left].length - rv);
+  return C.dim + left + " ".repeat(pad) + right + C.reset;
 }
 
 function wrapInput(text, width) {
@@ -1584,8 +1619,12 @@ function startDock() {
       editorKey(d.st, tok, {
         submit: (v) => {
           const t = v.trim();
-          if (t) { inputQueue.push(t); inputHistory.push(t); }
           d.st.buf = ""; d.st.pos = 0; d.st.histIdx = -1; d.st.selIdx = 0;
+          if (t) {
+            inputHistory.push(t);
+            if (interruptAgent(t)) emit(C.dim + "  ✎ you: " + t + C.reset);
+            else inputQueue.push(t);
+          }
           paint(d, false);
         },
         cancel: () => { d.st.buf = ""; d.st.pos = 0; d.st.selIdx = 0; paint(d, false); },
@@ -1718,9 +1757,10 @@ async function runTurn(messages, input) {
   const t0 = Date.now();
   const tc0 = stats.toolCalls;
   startDock();
+  liveMessages = messages;
   let reply;
   try { reply = await agent(messages, t0); }
-  finally { pendingInput = stopDock(); }
+  finally { liveMessages = null; pendingInput = stopDock(); }
   const secs = ((Date.now() - t0) / 1000).toFixed(1);
   const didWork = stats.toolCalls > tc0;
   console.log();
