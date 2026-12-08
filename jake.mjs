@@ -1263,18 +1263,29 @@ function askLine() {
         lines.push("");
       }
       lines.push(C.dim + TOP + C.reset);
-      for (const r of rows) {
+      rows.forEach((r, ri) => {
+        let styled;
         const vis = [...r.text].length;
-        lines.push(C.dim + "│" + C.reset + " " + C.white + r.text + C.reset +
+        if (ri === curRow) {
+          // block cursor overlays the char at the edit position (or ▏ at EOL)
+          const raw = r.text[curCol];
+          const cur = raw === undefined || raw === " " ? "▏" : raw;
+          styled = C.white + r.text.slice(0, curCol) + C.reset +
+            C.cyan + C.bold + cur + C.reset +
+            C.white + r.text.slice(curCol + (raw === undefined ? 0 : 1)) + C.reset;
+        } else {
+          styled = C.white + r.text + C.reset;
+        }
+        lines.push(C.dim + "│" + C.reset + " " + styled +
           " ".repeat(Math.max(0, IN_CW - vis)) + " " + C.dim + "│" + C.reset);
-      }
+      });
       lines.push(C.dim + BOT + C.reset);
       lines.push(statusLine());
-      return { text: lines.join("\n") + "\n", count: lines.length, targetLine: popupRows + 1 + curRow };
+      return { text: lines.join("\n") + "\n", count: lines.length };
     };
 
     const draw = () => {
-      const { text, count, targetLine } = render();
+      const { text, count } = render();
       if (drawnLines) {
         process.stdout.write("\x1b[" + drawnLines + "A");
         for (let i = 0; i < drawnLines; i++) process.stdout.write("\x1b[2K\n");
@@ -1282,10 +1293,6 @@ function askLine() {
       }
       process.stdout.write(text);
       drawnLines = count;
-      // park the real cursor inside the box at the edit position
-      const up = drawnLines - targetLine;
-      if (up > 0) process.stdout.write("\x1b[" + up + "A");
-      process.stdout.write("\r\x1b[" + (2 + curCol) + "C");
     };
 
     const cleanup = () => {
@@ -1298,12 +1305,14 @@ function askLine() {
       process.stdout.write("\r");
     };
 
+    process.stdout.write(C.hide);
     process.stdin.setRawMode(true);
     draw();
 
     const finish = (val) => {
       process.stdin.removeListener("data", onData);
       process.stdin.setRawMode(false);
+      process.stdout.write(C.show);
       cleanup();
       if (val.trim()) inputHistory.push(val);
       console.log(C.green + C.bold + "❭ " + C.reset + val);
@@ -1382,7 +1391,7 @@ function askLine() {
       if (s === "\x04") { finish("/exit"); return; }
       if (s && !/^[\x00-\x1f\x7f]/.test(s)) {
         buf = buf.slice(0, pos) + s + buf.slice(pos);
-        pos += [...s].length;
+        pos += s.length;
         selIdx = 0;
         draw();
       }
