@@ -1,0 +1,16 @@
+{
+  "name": "JakeCLI",
+  "version": "1.0.0",
+  "description": "Jake — Jake's personal terminal AI, powered by Cloudflare Workers AI",
+  "type": "module",
+  "bin": {
+    "jake": "./jake.mjs"
+  },
+  "scripts": {
+    "start": "node jake.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "ISC"
+}
