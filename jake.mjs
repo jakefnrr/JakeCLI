@@ -7,6 +7,7 @@ import path from "node:path";
 import os from "node:os";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import { execFile } from "node:child_process";
 
 const execAsync = promisify(exec);
 
@@ -41,6 +42,49 @@ const C = {
   gray: "\x1b[38;2;130;130;130m", white: "\x1b[38;2;240;240;240m",
   bgGreen: "\x1b[48;2;0;60;40m", bgCyan: "\x1b[48;2;0;50;60m",
 };
+// ---------- themes ----------
+const THEMES = {
+  phosphor: { // classic amber terminal
+    green: "\x1b[38;2;255;176;0m", cyan: "\x1b[38;2;255;200;80m",
+    yellow: "\x1b[38;2;255;220;120m", magenta: "\x1b[38;2;255;160;60m",
+    orange: "\x1b[38;2;255;190;90m", violet: "\x1b[38;2;230;180;80m",
+    pink: "\x1b[38;2;255;210;140m", gray: "\x1b[38;2;140;120;80m",
+    white: "\x1b[38;2;240;220;180m",
+  },
+  neon: {
+    green: "\x1b[38;2;0;255;136m", cyan: "\x1b[38;2;0;220;255m",
+    yellow: "\x1b[38;2;255;200;80m", magenta: "\x1b[38;2;220;120;255m",
+    orange: "\x1b[38;2;255;160;60m", violet: "\x1b[38;2;170;120;255m",
+    pink: "\x1b[38;2;255;120;200m", gray: "\x1b[38;2;130;130;130m",
+    white: "\x1b[38;2;240;240;240m",
+  },
+  ice: {
+    green: "\x1b[38;2;80;220;255m", cyan: "\x1b[38;2;120;200;255m",
+    yellow: "\x1b[38;2;160;230;255m", magenta: "\x1b[38;2;100;160;255m",
+    orange: "\x1b[38;2;140;220;255m", violet: "\x1b[38;2;90;140;255m",
+    pink: "\x1b[38;2;180;240;255m", gray: "\x1b[38;2;110;130;160m",
+    white: "\x1b[38;2;230;240;255m",
+  },
+  synth: {
+    green: "\x1b[38;2;0;255;170m", cyan: "\x1b[38;2;0;240;255m",
+    yellow: "\x1b[38;2;255;190;90m", magenta: "\x1b[38;2;255;80;200m",
+    orange: "\x1b[38;2;255;140;80m", violet: "\x1b[38;2;190;100;255m",
+    pink: "\x1b[38;2;255;100;220m", gray: "\x1b[38;2;120;110;140m",
+    white: "\x1b[38;2;235;225;255m",
+  },
+  mono: {
+    green: "\x1b[38;2;255;255;255m", cyan: "\x1b[38;2;220;220;220m",
+    yellow: "\x1b[38;2;200;200;200m", magenta: "\x1b[38;2;180;180;180m",
+    orange: "\x1b[38;2;160;160;160m", violet: "\x1b[38;2;140;140;140m",
+    pink: "\x1b[38;2;200;200;200m", gray: "\x1b[38;2;110;110;110m",
+    white: "\x1b[38;2;240;240;240m",
+  },
+};
+const THEME_NAMES = Object.keys(THEMES);
+let themeName = "phosphor";
+function setTheme(name) {
+  if (THEMES[name]) { themeName = name; Object.assign(C, THEMES[name]); }
+}
 const NEON = [C.green, C.cyan, C.yellow, C.magenta, C.orange, C.violet, C.pink];
 
 // ---------- box helpers ----------
@@ -97,6 +141,7 @@ function saveConfig(cfg) {
 }
 const savedCfg = loadConfig();
 if (savedCfg.model) selectedModel = savedCfg.model;
+setTheme(savedCfg.theme && THEMES[savedCfg.theme] ? savedCfg.theme : "phosphor");
 
 function memoryText() {
   try { return fs.readFileSync(MEMORY_FILE, "utf8").trim(); } catch { return ""; }
@@ -207,26 +252,134 @@ function fmt(text) {
   return out.replace(/\n{3,}/g, "\n\n");
 }
 
-// ---------- cat loader ----------
-// 4-frame running cat, neon green
-const CAT = [
-  ["  /\\_/\\  ", " ( o.o ) ", "  > ^ <  ", "  /| |\\  "],
-  ["  /\\_/\\  ", " ( o.o ) ", "  > ^ <  ", " / | | \\ "],
-  ["  /\\_/\\  ", " ( -.- ) ", "  > ^ <  ", "  /| |\\  "],
-  ["  /\\_/\\  ", " ( o.o ) ", "  > ^ <  ", "  \\| |/  "],
-];
-const CAT_H = CAT[0].length;
+// ---------- loader: spinning image (or text fallback) ----------
+// Put an image at ~/.jake/cat.png (or .jpg/.gif/.webp) — or set JAKE_IMAGE —
+// and jake renders it as a spinning truecolor image while it works.
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⦠", "⦧", "⦇", "⦏"];
 let activity = "thinking";
 let loaderId = null;
 let loaderLines = 0;
+let IMG = null; // { w, h, px: Uint8Array rgb, cols, rows }
+let imgLoading = null;
 
-function drawCat(frame, label) {
-  const cat = CAT[frame % CAT.length].map((l, i) => NEON[i % NEON.length] + l + C.reset);
+function findCatImage() {
+  if (process.env.JAKE_IMAGE && fs.existsSync(process.env.JAKE_IMAGE)) return process.env.JAKE_IMAGE;
+  for (const ext of ["png", "jpg", "jpeg", "gif", "webp", "heic", "bmp"]) {
+    const p = path.join(JAKE_DIR, "cat." + ext);
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function execFileP(cmd, args) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { timeout: 15000 }, (e, stdout, stderr) => {
+      if (e) reject(new Error(stderr || e.message)); else resolve(stdout);
+    });
+  });
+}
+
+// BMP is trivial to parse (uncompressed pixels) — sips converts anything to it.
+function parseBmp(buf) {
+  if (buf.length < 54 || buf.toString("ascii", 0, 2) !== "BM") return null;
+  const dataOff = buf.readUInt32LE(10);
+  const dibSize = buf.readUInt32LE(14);
+  const w = buf.readInt32LE(18);
+  const hRaw = buf.readInt32LE(22);
+  const topDown = hRaw < 0;
+  const h = Math.abs(hRaw);
+  const bpp = buf.readUInt16LE(28);
+  const comp = buf.readUInt32LE(30);
+  if (comp !== 0 || (bpp !== 24 && bpp !== 32) || w <= 0 || h <= 0) return null;
+  const bytesPP = bpp / 8;
+  const stride = Math.ceil((w * bytesPP) / 4) * 4;
+  const px = new Uint8Array(w * h * 3);
+  for (let y = 0; y < h; y++) {
+    const srcY = topDown ? y : h - 1 - y;
+    const row = dataOff + srcY * stride;
+    for (let x = 0; x < w; x++) {
+      const si = row + x * bytesPP;
+      const di = (y * w + x) * 3;
+      px[di] = buf[si + 2]; px[di + 1] = buf[si + 1]; px[di + 2] = buf[si]; // BGR -> RGB
+    }
+  }
+  return { w, h, px };
+}
+
+async function loadCatImage() {
+  const img = findCatImage();
+  if (!img) return;
+  try {
+    // terminal cell is ~twice as tall as wide → half-block chars need 1:2 pixel aspect
+    const COLS = Math.max(14, Math.min(30, Math.floor((W - 10) / 2)));
+    const dims = await execFileP("sips", ["-g", "pixelWidth", "-g", "pixelHeight", img]);
+    const iw = parseInt((dims.match(/pixelWidth:\s*(\d+)/) || [])[1], 10);
+    const ih = parseInt((dims.match(/pixelHeight:\s*(\d+)/) || [])[1], 10);
+    if (!iw || !ih) return;
+    let ph = Math.round(COLS * (ih / iw) * 0.5) * 2;
+    ph = Math.max(8, Math.min(44, ph));
+    const pw = COLS;
+    const bmpPath = path.join(JAKE_DIR, "cat-frame.bmp");
+    await execFileP("sips", ["-s", "format", "bmp", "-z", String(ph), String(pw), img, "--out", bmpPath]);
+    const parsed = parseBmp(fs.readFileSync(bmpPath));
+    if (parsed && parsed.w === pw && parsed.h === ph) {
+      IMG = { w: pw, h: ph, px: parsed.px, rows: ph / 2 };
+    }
+  } catch {}
+}
+imgLoading = loadCatImage();
+
+function hexFg(rgb, i) {
+  return "\x1b[38;2;" + rgb[i] + ";" + rgb[i + 1] + ";" + rgb[i + 2] + "m";
+}
+function hexBg(rgb, i) {
+  return "\x1b[48;2;" + rgb[i] + ";" + rgb[i + 1] + ";" + rgb[i + 2] + "m";
+}
+
+// rotate pixel buffer by angle (radians), nearest neighbor, black outside
+function rotatePixels(img, angle) {
+  const { w, h, px } = img;
+  const out = new Uint8Array(w * h * 3);
+  const cos = Math.cos(angle), sin = Math.sin(angle);
+  const cx = (w - 1) / 2, cy = (h - 1) / 2;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const dx = x - cx, dy = y - cy;
+      const sx = Math.round(cx + dx * cos + dy * sin);
+      const sy = Math.round(cy - dx * sin + dy * cos);
+      const di = (y * w + x) * 3;
+      if (sx >= 0 && sx < w && sy >= 0 && sy < h) {
+        const si = (sy * w + sx) * 3;
+        out[di] = px[si]; out[di + 1] = px[si + 1]; out[di + 2] = px[si + 2];
+      }
+    }
+  }
+  return out;
+}
+
+let spinAngle = 0;
+function drawLoader(frame) {
   const s = ((Date.now() - stats.startedAt) / 1000).toFixed(0);
-  const status = C.dim + "  " + label + " · " + s + "s" + C.reset;
-  const lines = ["", ...cat.map((l) => "  " + l), "", status];
-  return lines;
+  const status = C.dim + "  " + C.cyan + activity + C.reset + C.dim + " · " + s + "s" + C.reset;
+  if (IMG) {
+    spinAngle += 0.35; // radians per frame — lazy smooth spin
+    const px = rotatePixels(IMG, spinAngle);
+    const lines = [""];
+    for (let r = 0; r < IMG.rows; r++) {
+      let line = "  ";
+      for (let c = 0; c < IMG.w; c++) {
+        const ti = ((2 * r) * IMG.w + c) * 3;
+        const bi = ((2 * r + 1) * IMG.w + c) * 3;
+        line += hexFg(px, ti) + hexBg(px, bi) + "▀" + C.reset;
+      }
+      lines.push(line);
+    }
+    lines.push("", status);
+    return lines;
+  }
+  // text fallback: clean spinner
+  const spin = SPIN[frame % SPIN.length];
+  return ["", "  " + C.cyan + spin + C.reset + "  " + C.white + activity + C.reset + C.dim + " · " + s + "s" + C.reset, ""];
 }
 
 function startLoader() {
@@ -234,7 +387,7 @@ function startLoader() {
   let frame = 0;
   loaderLines = 0;
   const tick = () => {
-    const lines = drawCat(frame++, activity);
+    const lines = drawLoader(frame++);
     if (loaderLines) process.stdout.write("\x1b[" + loaderLines + "A");
     for (let i = 0; i < loaderLines; i++) process.stdout.write("\x1b[2K\n");
     if (loaderLines) process.stdout.write("\x1b[" + loaderLines + "A");
@@ -739,6 +892,7 @@ const COMMANDS = [
   { cmd: "/compact", desc: "trim history to save context" },
   { cmd: "/context", desc: "show project context files jake sees" },
   { cmd: "/version", desc: "version info" },
+  { cmd: "/theme", desc: "cycle color theme (or /theme synth)" },
 ];
 
 async function modelPicker() {
@@ -886,6 +1040,18 @@ async function handleCommand(input, history) {
       return true;
     }
     case "/version": console.log(C.dim + "  jake v" + VERSION + " · backend jake-ai-bubble worker" + C.reset); return true;
+    case "/theme": {
+      let next;
+      if (arg && THEMES[arg]) next = arg;
+      else {
+        const i = THEME_NAMES.indexOf(themeName);
+        next = THEME_NAMES[(i + 1) % THEME_NAMES.length];
+      }
+      setTheme(next);
+      saveConfig({ ...loadConfig(), theme: next });
+      console.log("\n" + C.dim + "  theme → " + C.cyan + next + C.reset + C.dim + "  (themes: " + THEME_NAMES.join(", ") + ")" + C.reset + "\n");
+      return true;
+    }
     default:
       console.log(C.red + "  unknown command: " + cmd + " — try /help" + C.reset);
       return true;
