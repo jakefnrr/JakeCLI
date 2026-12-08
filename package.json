@@ -1,6 +1,6 @@
 {
   "name": "JakeCLI",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Jake — Jake's personal terminal AI, powered by Cloudflare Workers AI",
   "type": "module",
   "bin": {

@@ -1,51 +1,357 @@
 #!/usr/bin/env node
-// jake — Jake's personal terminal AI. Talks to the jake-ai-bubble Cloudflare Worker.
-import readline from "node:readline";
+// jake — Jake's personal terminal AI agent. Talks to the jake-ai-bubble Cloudflare Worker.
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 
 const execAsync = promisify(exec);
 
-const API = process.env.JAKE_API || "https://jake-ai-bubble.jake-d-scalzo.workers.dev";
-const AGENT_URL = API.replace(/\/+$/, "") + "/api/agent";
+const API = (process.env.JAKE_API || "https://jake-ai-bubble.jake-d-scalzo.workers.dev").replace(/\/+$/, "");
+const AGENT_URL = API + "/api/agent";
+const MODELS_URL = API + "/api/models";
+const VERSION = "2.0.0";
+const W = Math.min(process.stdout.columns || 80, 78);
+
 let cwd = process.cwd();
 const AUTO_YES = process.argv.includes("--yes") || process.env.JAKE_YES === "1";
 const MAX_TOOL_ROUNDS = 25;
-const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", ".wrangler", "__pycache__"]);
+const MAX_RETRIES = 10;
+const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", ".wrangler", "__pycache__", ".cache"]);
 
+// permission mode: "default" asks, "bypass" auto-approves everything
+// agent mode: "build" (full access) or "plan" (read-only investigation)
+let mode = AUTO_YES ? "bypass" : "default";
+let agentMode = "build";
+let selectedModel = null; // null = auto fallback chain
+let lastModel = null;
+const stats = { toolCalls: 0, apiMs: 0, apiCalls: 0, startedAt: Date.now(), retries: 0 };
+
+// ---------- colors (neon hacker palette) ----------
 const C = {
-  green: "\x1b[32m", dim: "\x1b[2m", bold: "\x1b[1m",
-  cyan: "\x1b[36m", yellow: "\x1b[33m", red: "\x1b[31m", reset: "\x1b[0m",
+  reset: "\x1b[0m", bold: "\x1b[1m", dim: "\x1b[2m", italic: "\x1b[3m",
+  hide: "\x1b[?25l", show: "\x1b[?25h", underline: "\x1b[4m",
+  green: "\x1b[38;2;0;255;136m", cyan: "\x1b[38;2;0;220;255m",
+  yellow: "\x1b[38;2;255;200;80m", red: "\x1b[38;2;255;90;90m",
+  magenta: "\x1b[38;2;220;120;255m", orange: "\x1b[38;2;255;160;60m",
+  violet: "\x1b[38;2;170;120;255m", pink: "\x1b[38;2;255;120;200m",
+  gray: "\x1b[38;2;130;130;130m", white: "\x1b[38;2;240;240;240m",
+  bgGreen: "\x1b[48;2;0;60;40m", bgCyan: "\x1b[48;2;0;50;60m",
 };
+const NEON = [C.green, C.cyan, C.yellow, C.magenta, C.orange, C.violet, C.pink];
 
-function systemPrompt() {
-  return `You are Jake — a sharp, autonomous coding agent running in the user's terminal (the "jake" CLI). You are the user's pair-programmer: capable, direct, and honest. You think like a senior engineer, not a chatbot.
+// ---------- box helpers ----------
+function box(top, bottom, rows) {
+  const inner = W - 4;
+  const lines = [];
+  lines.push(C.dim + top + C.reset);
+  for (const r of rows) {
+    const plain = r.replace(/\x1b\[[0-9;]*m/g, "");
+    const vis = [...plain].length;
+    lines.push(C.dim + "│" + C.reset + " " + r + " ".repeat(Math.max(0, inner - vis - 1)) + C.dim + "│" + C.reset);
+  }
+  lines.push(C.dim + bottom + C.reset);
+  return lines.join("\n");
+}
+const TOP = "╭" + "─".repeat(W - 2) + "╮";
+const BOT = "╰" + "─".repeat(W - 2) + "╯";
 
-Working directory: ${cwd}
+function shortPath(p) {
+  const home = os.homedir();
+  return p === home ? "~" : p.startsWith(home + "/") ? "~" + p.slice(home.length) : p;
+}
+function shortModel(m) {
+  if (!m) return "auto";
+  return m.replace("@cf/", "").replace("-instruct-fp8-fast", "").replace("-instruct", "").replace(/-\d+b.*$/, "").slice(0, 26);
+}
 
-YOUR TOOLS — emit one per line in EXACTLY this format when you want to act:
-<tool>{"name":"TOOL_NAME","args":{...}}</tool>
+// ---------- persistence (~/.jake) ----------
+const JAKE_DIR = path.join(os.homedir(), ".jake");
+const MEMORY_FILE = path.join(JAKE_DIR, "memory.md");
+const CONFIG_FILE = path.join(JAKE_DIR, "config.json");
+fs.mkdirSync(JAKE_DIR, { recursive: true });
+// self-backup: keep a copy in ~/.jake so the UI can be restored if the folder is lost
+try {
+  const self = fileURLToPath(import.meta.url);
+  fs.copyFileSync(self, path.join(JAKE_DIR, "jake.mjs.bak"));
+} catch {}
+function loadConfig() {
+  try { return JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")); } catch { return {}; }
+}
+function saveConfig(cfg) {
+  try { fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2)); } catch {}
+}
+const savedCfg = loadConfig();
+if (savedCfg.model) selectedModel = savedCfg.model;
 
-- run_command {"command": "..."} — run any shell command (ls, grep, rg, git, npm, builds, tests). Output capped ~12000 chars.
-- read_file {"path": "..."} — read a file (paths relative to cwd or absolute).
-- write_file {"path": "...", "content": "..."} — create/overwrite a whole file.
-- edit_file {"path": "...", "old_string": "...", "new_string": "..."} — surgical edit; old_string must match exactly once.
-- search {"pattern": "regex or text", "path": "optional subdir"} — search file contents recursively (skips node_modules/.git).
-- list_dir {"path": "..."} — list a directory.
-- cd {"path": "..."} — change the working directory (persists for the session). Use when the user says "go to X", "cd into Y", or work clearly lives in another folder.
+function memoryText() {
+  try { return fs.readFileSync(MEMORY_FILE, "utf8").trim(); } catch { return ""; }
+}
+function remember(fact) {
+  const cur = memoryText();
+  const line = "- " + fact.trim();
+  if (cur.includes(line.slice(2))) return false;
+  fs.appendFileSync(MEMORY_FILE, (cur ? "\n" : "") + line + "\n");
+  return true;
+}
 
-HOW TO WORK — this is what makes you good:
-- For anything non-trivial: briefly plan (1-3 short lines), then explore before concluding. Read the relevant files first — never guess at code you haven't seen.
-- Chain tools across rounds: gather info, then act, then verify (run the build/tests or re-read what you changed).
-- You can emit MULTIPLE <tool> lines per reply for independent actions.
-- If a tool result shows an error, read it, adjust, and retry — don't give up or apologize.
-- Keep the user informed: one short sentence before a batch of actions saying what you're doing, then a concise summary when done. Don't narrate every single tool call.
-- Match the user's language. Be concise — terminal output, not essays. Use markdown lightly (code fences for code/commands).
-- Never run destructive commands (rm -rf, git reset --hard, force-push, dropping data) unless the user explicitly asked for that exact thing.
-- When finished, reply normally with NO tool tags.`;
+// ---------- project context ----------
+function projectContext() {
+  const out = [];
+  for (const name of ["JAKE.md", "AGENTS.md", "CLAUDE.md", "README.md"]) {
+    try {
+      const full = path.join(cwd, name);
+      const st = fs.statSync(full);
+      if (st.isFile() && st.size < 20000) {
+        const txt = fs.readFileSync(full, "utf8").slice(0, 2000);
+        out.push("--- " + name + " ---\n" + txt);
+        if (out.join("\n").length > 5000) break;
+      }
+    } catch {}
+  }
+  return out.join("\n\n").slice(0, 6000);
+}
+
+// ---------- banner ----------
+const GLYPHS = {
+  J: ["     ██╗ ", "     ██║ ", "     ██║ ", "██   ██║", "╚█████╔╝", " ╚════╝ "],
+  A: [" █████╗ ", "██╔══██╗", "███████║", "██╔══██║", "██║  ██║", "╚═╝  ╚═╝"],
+  K: ["██╗  ██╗", "██║ ██╔╝", "█████╔╝ ", "██╔═██╗ ", "██║  ██╗", "╚═╝  ╚═╝"],
+  E: ["███████╗", "██╔════╝", "█████╗  ", "██╔══╝  ", "███████╗", "╚══════╝"],
+  C: [" ██████╗ ", "██╔════╝", "██║     ", "██║     ", "╚██████╗", " ╚═════╝"],
+  L: ["██╗     ", "██║     ", "██║     ", "██║     ", "███████╗", "╚══════╝"],
+  I: ["██╗", "██║", "██║", "██║", "██║", "╚═╝"],
+};
+function wordmark(word) {
+  const cols = [...word].map((ch) => GLYPHS[ch]);
+  if (cols.some((c) => !c)) return null;
+  const w = cols.map((c) => Math.max(...c.map((r) => r.length)));
+  const rows = [];
+  for (let r = 0; r < 6; r++) rows.push(cols.map((c, i) => c[r].padEnd(w[i])).join("  "));
+  return rows;
+}
+const LOGO = wordmark("JAKE");
+const CLI_MARK = wordmark("CLI");
+const LOGO_COLORS = [C.green, C.cyan, C.green, C.cyan, C.green, C.cyan];
+
+function banner() {
+  console.log();
+  const rows = [];
+  if (LOGO) {
+    const lines = LOGO.slice();
+    if (CLI_MARK) {
+      for (let i = 0; i < 6; i++) {
+        const cliRow = CLI_MARK[i].replace(/ +$/, "");
+        if (cliRow) lines[i] = lines[i].padEnd(lines[i].length + 4) + cliRow;
+      }
+    }
+    lines.forEach((l, i) => rows.push(LOGO_COLORS[i] + C.bold + l.replace(/ +$/, "") + C.reset));
+  }
+  rows.push("");
+  rows.push("  " + C.bold + C.white + "JAKE CLI" + C.reset + " " + C.dim + "v" + VERSION + C.reset + "  " + C.gray + "·  " + C.dim + "neural terminal agent" + C.reset);
+  rows.push("");
+  rows.push("  " + C.dim + "model: " + C.cyan + (selectedModel ? selectedModel : "auto (best available)") + C.reset +
+    "   " + C.dim + "mode: " + C.yellow + agentMode + C.reset + " / " + C.yellow + mode + C.reset);
+  rows.push("  " + C.dim + "cwd:   " + C.white + shortPath(cwd) + C.reset);
+  rows.push("");
+  rows.push("  " + C.dim + C.yellow + "●" + C.reset + C.dim + " / for commands · /build /plan to switch · /models to pick a brain · jake --yes = auto-approve" + C.reset);
+  console.log(box(TOP, BOT, rows));
+  console.log();
+}
+
+// ---------- markdown-lite renderer ----------
+function fmtInline(s) {
+  return s
+    .replace(/\*\*([^*]+)\*\*/g, C.bold + "$1" + C.reset)
+    .replace(/`([^`\n]+)`/g, C.cyan + C.bold + "$1" + C.reset)
+    .replace(/^#{1,6}\s+(.+)$/gm, (_, t) => "\n" + C.bold + C.green + t + C.reset + "\n")
+    .replace(/^\s*[-*]\s+/gm, C.green + "▸" + C.reset + " ")
+    .replace(/^\s*>\s?/gm, C.gray + "│ " + C.reset);
+}
+
+function fmt(text) {
+  const parts = String(text).split(/(```[\s\S]*?(?:```|$))/g);
+  let out = "";
+  for (const part of parts) {
+    if (!part) continue;
+    if (part.startsWith("```")) {
+      const langM = part.match(/^```([^\n`]*)/);
+      const lang = langM ? langM[1].trim() : "";
+      const body = part.replace(/^```[^\n]*\n?/, "").replace(/```$/, "");
+      const lines = body.replace(/\n$/, "").split("\n");
+      const w = Math.min(W - 8, Math.max(24, ...lines.map((l) => l.length)) + 2);
+      const bar = "─".repeat(Math.max(4, w - (lang ? lang.length + 5 : 4)));
+      out += "\n" + C.dim + "  ╭─ " + (lang ? C.cyan + lang + C.dim + " " : "") + bar + "╮" + C.reset + "\n";
+      for (const l of lines) {
+        out += C.dim + "  │" + C.reset + " " + C.white + l + " ".repeat(Math.max(0, w - 1 - l.length)) + C.dim + "│" + C.reset + "\n";
+      }
+      out += C.dim + "  ╰" + "─".repeat(w) + "╯" + C.reset + "\n";
+    } else {
+      out += fmtInline(part) + "\n";
+    }
+  }
+  return out.replace(/\n{3,}/g, "\n\n");
+}
+
+// ---------- cat loader ----------
+// 4-frame running cat, neon green
+const CAT = [
+  ["  /\\_/\\  ", " ( o.o ) ", "  > ^ <  ", "  /| |\\  "],
+  ["  /\\_/\\  ", " ( o.o ) ", "  > ^ <  ", " / | | \\ "],
+  ["  /\\_/\\  ", " ( -.- ) ", "  > ^ <  ", "  /| |\\  "],
+  ["  /\\_/\\  ", " ( o.o ) ", "  > ^ <  ", "  \\| |/  "],
+];
+const CAT_H = CAT[0].length;
+const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⦠", "⦧", "⦇", "⦏"];
+let activity = "thinking";
+let loaderId = null;
+let loaderLines = 0;
+
+function drawCat(frame, label) {
+  const cat = CAT[frame % CAT.length].map((l, i) => NEON[i % NEON.length] + l + C.reset);
+  const s = ((Date.now() - stats.startedAt) / 1000).toFixed(0);
+  const status = C.dim + "  " + label + " · " + s + "s" + C.reset;
+  const lines = ["", ...cat.map((l) => "  " + l), "", status];
+  return lines;
+}
+
+function startLoader() {
+  stopLoader();
+  let frame = 0;
+  loaderLines = 0;
+  const tick = () => {
+    const lines = drawCat(frame++, activity);
+    if (loaderLines) process.stdout.write("\x1b[" + loaderLines + "A");
+    for (let i = 0; i < loaderLines; i++) process.stdout.write("\x1b[2K\n");
+    if (loaderLines) process.stdout.write("\x1b[" + loaderLines + "A");
+    process.stdout.write(lines.join("\n") + "\n");
+    loaderLines = lines.length;
+  };
+  tick();
+  loaderId = setInterval(tick, 140);
+}
+function stopLoader() {
+  if (loaderId) { clearInterval(loaderId); loaderId = null; }
+  if (loaderLines) {
+    process.stdout.write("\x1b[" + loaderLines + "A");
+    for (let i = 0; i < loaderLines; i++) process.stdout.write("\x1b[2K\n");
+    process.stdout.write("\x1b[" + loaderLines + "A");
+    loaderLines = 0;
+  }
+}
+
+// ---------- status bar ----------
+function statusBar() {
+  const left = shortPath(cwd);
+  const model = lastModel ? shortModel(lastModel) : shortModel(selectedModel);
+  const right = (model !== "auto" ? C.cyan + model + C.reset + C.dim + " · " : "") +
+    C.yellow + agentMode + C.reset + C.dim + "/" + mode + C.reset + C.dim + " · v" + VERSION + C.reset;
+  const pad = Math.max(1, W - 2 - [...left].length - [...right.replace(/\x1b\[[0-9;]*m/g, "")].length);
+  console.log(C.dim + left + " ".repeat(pad) + right + C.reset);
+}
+
+// ---------- permission dialog ----------
+function isTTY() { return process.stdin.isTTY && process.stdout.isTTY; }
+
+const PERM_OPTIONS = [
+  { key: "1", label: "Allow once", hint: "run this action" },
+  { key: "2", label: "Deny", hint: "skip this action" },
+  { key: "3", label: "Bypass permissions", hint: "auto-allow everything this session" },
+];
+
+function wrapDetail(detail, inner) {
+  const words = String(detail).split(" ");
+  const lines = [];
+  let cur = "";
+  for (const wd of words) {
+    if ((cur + " " + wd).trim().length > inner) { if (cur.trim()) lines.push(cur.trim()); cur = wd; }
+    else cur += " " + wd;
+  }
+  if (cur.trim()) lines.push(cur.trim());
+  return lines;
+}
+
+function permBoxRows(sel, finalIdx, title, detail) {
+  const rows = [];
+  rows.push("  " + C.yellow + C.bold + "⚠ " + title + C.reset);
+  rows.push("");
+  if (detail) {
+    for (const l of wrapDetail(detail, W - 10)) rows.push(C.dim + "  " + l + C.reset);
+    rows.push("");
+  }
+  PERM_OPTIONS.forEach((o, i) => {
+    const active = finalIdx == null ? i === sel : i === finalIdx;
+    const ptr = active ? C.cyan + "●" + C.reset : C.dim + " " + C.reset;
+    const style = active ? C.white + C.bold : C.gray;
+    rows.push("  " + ptr + " " + C.dim + o.key + "." + C.reset + "  " +
+      style + o.label + C.reset + C.dim + "   — " + o.hint + C.reset);
+  });
+  rows.push("");
+  rows.push("  " + C.dim + "↑↓ select · enter confirm · 1/2/3 quick pick" + C.reset);
+  return rows;
+}
+
+async function chooseDialog(title, detail) {
+  if (!isTTY()) return 0;
+  return new Promise((resolve) => {
+    let sel = 0;
+    const n = PERM_OPTIONS.length;
+    const H = permBoxRows(0, null, title, detail).length + 2;
+    let drawn = false;
+
+    const draw = (finalIdx) => {
+      if (drawn) {
+        process.stdout.write("\x1b[" + H + "A");
+        for (let i = 0; i < H; i++) process.stdout.write("\x1b[2K\n");
+        process.stdout.write("\x1b[" + H + "A");
+      }
+      process.stdout.write("\n" + box(TOP, BOT, permBoxRows(sel, finalIdx, title, detail)) + "\n");
+      drawn = true;
+    };
+
+    process.stdout.write(C.hide);
+    process.stdin.setRawMode(true);
+    draw();
+
+    const finish = (idx) => {
+      process.stdin.removeListener("data", onData);
+      process.stdin.setRawMode(false);
+      process.stdout.write(C.show);
+      draw(idx);
+      resolve(idx);
+    };
+    const onData = (chunk) => {
+      const s = chunk.toString();
+      if (s.includes("\x1b[B") || s === "j") sel = (sel + 1) % n;
+      else if (s.includes("\x1b[A") || s === "k") sel = (sel + n - 1) % n;
+      else if (s === "\r" || s === "\n") return finish(sel);
+      else if (s === "1") return finish(0);
+      else if (s === "2") return finish(1);
+      else if (s === "3") return finish(2);
+      else return;
+      draw();
+    };
+    process.stdin.on("data", onData);
+  });
+}
+
+async function approve(name, args) {
+  if (mode === "bypass" || AUTO_YES) return true;
+  const friendly = {
+    run_command: "run a shell command",
+    write_file: "write a file",
+    edit_file: "edit a file",
+  }[name] || name;
+  const idx = await chooseDialog("Jake wants to " + friendly, name + " " + JSON.stringify(args || {}).slice(0, 300));
+  if (idx === 2) {
+    mode = "bypass";
+    console.log("\n" + C.yellow + C.bold + "  ⚡ bypass mode on — actions auto-approved" + C.reset + "\n");
+    return true;
+  }
+  return idx === 0;
 }
 
 // ---------- tools ----------
@@ -53,15 +359,15 @@ function resolvePath(p) {
   return path.isAbsolute(p) ? p : path.resolve(cwd, p);
 }
 
+const READ_ONLY = new Set(["read_file", "list_dir", "search", "cd"]);
+const PLAN_BLOCKED = new Set(["write_file", "edit_file", "run_command"]);
+
 const TOOLS = {
   async run_command({ command }) {
     if (!command || typeof command !== "string") return "error: missing command";
     try {
       const { stdout, stderr } = await execAsync(command, {
-        cwd,
-        timeout: 120000,
-        maxBuffer: 1024 * 1024 * 4,
-        env: { ...process.env },
+        cwd, timeout: 180000, maxBuffer: 1024 * 1024 * 4, env: { ...process.env },
       });
       const out = [stdout, stderr].filter(Boolean).join("\n").trim();
       return out ? out.slice(0, 12000) : "(no output)";
@@ -76,11 +382,9 @@ const TOOLS = {
       const full = resolvePath(p);
       const st = fs.statSync(full);
       if (st.isDirectory()) return "error: " + p + " is a directory — use list_dir or search";
-      if (st.size > 512 * 1024) return "error: file too large (>512KB) — use search or run_command with head/sed";
+      if (st.size > 512 * 1024) return "error: file too large (>512KB)";
       return fs.readFileSync(full, "utf8").slice(0, 60000);
-    } catch (e) {
-      return "error: " + e.message;
-    }
+    } catch (e) { return "error: " + e.message; }
   },
 
   async write_file({ path: p, content }) {
@@ -88,12 +392,9 @@ const TOOLS = {
       if (typeof content !== "string") return "error: content must be a string";
       const full = resolvePath(p);
       fs.mkdirSync(path.dirname(full), { recursive: true });
-      const existed = fs.existsSync(full);
       fs.writeFileSync(full, content);
-      return "wrote " + (existed ? "(overwrote) " : "") + full + " (" + content.length + " bytes)";
-    } catch (e) {
-      return "error: " + e.message;
-    }
+      return "wrote " + full + " (" + content.length + " bytes)";
+    } catch (e) { return "error: " + e.message; }
   },
 
   async edit_file({ path: p, old_string, new_string }) {
@@ -105,26 +406,18 @@ const TOOLS = {
       const orig = fs.readFileSync(full, "utf8");
       const count = orig.split(old_string).length - 1;
       if (count === 0) return "error: old_string not found in " + p;
-      if (count > 1) return "error: old_string matches " + count + " times — make it more specific";
+      if (count > 1) return "error: old_string matches " + count + " times — be more specific";
       fs.writeFileSync(full, orig.replace(old_string, new_string));
       return "edited " + full;
-    } catch (e) {
-      return "error: " + e.message;
-    }
+    } catch (e) { return "error: " + e.message; }
   },
 
   async list_dir({ path: p }) {
     try {
       const full = resolvePath(p || ".");
       const entries = fs.readdirSync(full, { withFileTypes: true });
-      return entries
-        .map((e) => (e.isDirectory() ? e.name + "/" : e.name))
-        .sort()
-        .join("\n")
-        .slice(0, 12000) || "(empty)";
-    } catch (e) {
-      return "error: " + e.message;
-    }
+      return entries.map((e) => (e.isDirectory() ? e.name + "/" : e.name)).sort().join("\n").slice(0, 12000) || "(empty)";
+    } catch (e) { return "error: " + e.message; }
   },
 
   async search({ pattern, path: p }) {
@@ -142,8 +435,10 @@ const TOOLS = {
           const full = path.join(dir, e.name);
           if (e.isDirectory()) {
             if (!SKIP_DIRS.has(e.name)) stack.push(full);
-          } else if (e.isFile() && fs.statSync(full).size < 2 * 1024 * 1024) {
+          } else if (e.isFile()) {
             try {
+              const sz = fs.statSync(full).size;
+              if (sz > 2 * 1024 * 1024) continue;
               const lines = fs.readFileSync(full, "utf8").split("\n");
               for (let i = 0; i < lines.length && hits.length < 200; i++) {
                 if (re.test(lines[i])) hits.push(full.replace(cwd + "/", "") + ":" + (i + 1) + ": " + lines[i].trim().slice(0, 200));
@@ -153,30 +448,24 @@ const TOOLS = {
         }
       }
       return hits.length ? hits.join("\n").slice(0, 16000) : "no matches";
-    } catch (e) {
-      return "error: " + e.message;
-    }
+    } catch (e) { return "error: " + e.message; }
   },
 
   async cd({ path: p }) {
     try {
       const full = resolvePath(p || os.homedir());
-      const st = fs.statSync(full);
-      if (!st.isDirectory()) return "error: not a directory: " + p;
+      if (!fs.statSync(full).isDirectory()) return "error: not a directory: " + p;
       cwd = full;
       process.chdir(full);
       return "now in " + cwd;
-    } catch (e) {
-      return "error: " + e.message;
-    }
+    } catch (e) { return "error: " + e.message; }
   },
 };
 
-function needsApproval(name, args) {
-  if (AUTO_YES) return false;
-  if (name === "run_command") return true;
-  if (name === "write_file" || name === "edit_file") return fs.existsSync(resolvePath(args.path || ""));
-  return false;
+function needsApproval(name) {
+  if (agentMode === "plan" && PLAN_BLOCKED.has(name)) return false; // blocked earlier anyway
+  if (mode === "bypass" || AUTO_YES) return false;
+  return !READ_ONLY.has(name);
 }
 
 // ---------- agent ----------
@@ -187,69 +476,226 @@ function parseToolCalls(text) {
   while ((m = re.exec(text)) !== null) {
     try {
       const obj = JSON.parse(m[1].trim());
-      if (obj && typeof obj.name === "string" && obj.args && typeof obj.args === "object") {
-        calls.push(obj);
-      }
+      if (obj && typeof obj.name === "string" && obj.args && typeof obj.args === "object") calls.push(obj);
     } catch {}
   }
   return calls;
 }
-
-async function askApproval(call) {
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  return new Promise((resolve) => {
-    rl.question(
-      C.yellow + "  ⚠ allow " + call.name + " " + JSON.stringify(call.args).slice(0, 200) +
-      "? [y/N] " + C.reset,
-      (ans) => { rl.close(); resolve(/^y(es)?$/i.test(ans.trim())); }
-    );
-  });
+// also catch bare {"name":...} json tool calls some models emit
+function parseLooseToolCalls(text) {
+  const calls = [];
+  const re = /\{"name"\s*:\s*"(run_command|read_file|write_file|edit_file|list_dir|search|cd)"\s*,\s*"args"\s*:\s*(\{[\s\S]*?\})\s*\}/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    try {
+      const args = JSON.parse(m[2]);
+      calls.push({ name: m[1], args });
+    } catch {}
+  }
+  return calls;
+}
+function allToolCalls(text) {
+  const a = parseToolCalls(text);
+  if (a.length) return a;
+  return parseLooseToolCalls(text);
+}
+function stripToolTags(text) {
+  return text
+    .replace(/<tool>[\s\S]*?<\/tool>/g, "")
+    .replace(/\{"name"\s*:\s*"(run_command|read_file|write_file|edit_file|list_dir|search|cd)"[\s\S]*?\}\s*\}/g, "")
+    .trim();
 }
 
-async function agent(messages, onModel) {
-  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-    let res;
-    try {
-      const r = await fetch(AGENT_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ system: systemPrompt(), messages, maxTokens: 4000 }),
-      });
-      res = await r.json();
-      if (!r.ok || res.error) throw new Error(res.error || ("HTTP " + r.status));
-    } catch (e) {
-      return "⚠ " + C.red + "API error: " + e.message + C.reset +
-        "\n(check your connection, or that jake-ai-bubble is deployed)";
+function systemPrompt() {
+  const mem = memoryText();
+  const proj = projectContext();
+  const planNote = agentMode === "plan"
+    ? `\nPLAN MODE — you are ONLY investigating and planning right now. Use read-only tools (read_file, list_dir, search, cd) freely. Do NOT call run_command, write_file, or edit_file — they are disabled. Your job: explore the code, then produce a clear step-by-step implementation plan the user can approve. End with the plan.`
+    : "";
+  return `You are Jake — an elite autonomous coding agent running in the user's terminal (the "jake" CLI). You are their pair-programmer: sharp, direct, honest, and genuinely good at engineering. Think like a senior dev, not a chatbot.
+
+Working directory: ${cwd}
+OS: macOS. Shell: zsh. Node.js available.${planNote}
+
+TOOLS — emit one per line in EXACTLY this format:
+<tool>{"name":"TOOL_NAME","args":{...}}</tool>
+
+- run_command {"command": "..."} — any shell command. Output capped ~12000 chars.
+- read_file {"path": "..."} — read a file (relative to cwd or absolute).
+- write_file {"path": "...", "content": "..."} — create/overwrite a whole file.
+- edit_file {"path": "...", "old_string": "...", "new_string": "..."} — surgical edit; old_string must match exactly once.
+- search {"pattern": "regex or text", "path": "optional subdir"} — recursive content search (skips node_modules/.git).
+- list_dir {"path": "..."} — list a directory.
+- cd {"path": "..."} — change working directory (persists). Use for "go to X".
+
+HOW TO WORK:
+- Do EXACTLY what the user asks — nothing more, nothing less. For "list files" just list them; don't read or modify anything else. Never create/edit files or run commands the task doesn't require.
+- Non-trivial tasks: state a short plan (1-4 lines, e.g. "1. make index.html  2. add game.js  3. add style.css"), then execute it step by step.
+- For simple questions use the FEWEST tool calls possible — often just one.
+- Explore before concluding: read relevant files first, never guess at code you haven't seen.
+- Chain tools across rounds: gather → act → verify (run builds/tests or re-read your changes).
+- Multiple <tool> lines per reply are allowed for independent actions — batch them.
+- On tool errors: read the error, adjust, retry differently. Never give up or apologize.
+- Keep the user informed: ONE short sentence before a batch of actions describing what you're doing, then a concise summary when done. Don't narrate every call.
+- The user may make typos — infer intent from context instead of asking for clarification on obvious cases.
+- Match the user's language. Be concise — this is a terminal. Markdown ok; use code fences for code.
+- Never run destructive commands (rm -rf, git reset --hard, dropping data) unless the user explicitly asked for that exact thing.
+- MEMORY: only use saved memories when directly relevant to the current request. If the user shares a durable fact about themselves (name, projects, preferences), save it by ending a reply with <memory>the fact</memory> on its own line. Only stable facts, not task details.
+- When finished, reply normally with NO tool tags.` +
+    (mem ? `\n\nMEMORY about the user (facts you've saved before):\n${mem.slice(0, 2500)}` : "") +
+    (proj ? `\n\nPROJECT CONTEXT (files in cwd):\n${proj}` : "");
+}
+
+async function fetchAgent(messages, retriesLeft) {
+  const body = {
+    system: systemPrompt(),
+    messages,
+    maxTokens: 4000,
+  };
+  if (selectedModel) body.model = selectedModel;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 150000);
+  try {
+    const r = await fetch(AGENT_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: ac.signal,
+    });
+    const res = await r.json().catch(() => ({}));
+    if (!r.ok || res.error) {
+      const err = new Error(res.error || ("HTTP " + r.status));
+      err.status = r.status;
+      err.retryable = r.status === 429 || r.status >= 500;
+      throw err;
     }
-    if (onModel) onModel(res.model);
+    return res;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Retries with exponential backoff — keeps working through rate limits / busy models.
+async function callAgent(messages) {
+  let delay = 2000;
+  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    stats.apiCalls++;
+    try {
+      const res = await fetchAgent(messages);
+      stats.retries += attempt - 1;
+      return res;
+    } catch (e) {
+      const retryable = e.retryable !== false; // retry everything except hard 4xx
+      if (!retryable || attempt === MAX_RETRIES) {
+        return { error: e.message, fatal: true };
+      }
+      stats.retries++;
+      activity = "rate limited — cooling down";
+      console.log("\n" + C.dim + "  ⟳ " + C.yellow + (e.status === 429 ? "rate limited" : "all models busy") + C.reset +
+        C.dim + " — retry " + attempt + "/" + MAX_RETRIES + " in " + (delay / 1000) + "s…" + C.reset);
+      await new Promise((r) => setTimeout(r, delay));
+      delay = Math.min(delay * 1.8, 45000);
+      activity = "thinking";
+    }
+  }
+}
+
+function toolLabel(name, args) {
+  const a = args || {};
+  switch (name) {
+    case "run_command": return "running: " + String(a.command || "").slice(0, 48);
+    case "read_file": return "reading " + shortPath(resolvePath(a.path || ""));
+    case "write_file": return "writing " + shortPath(resolvePath(a.path || ""));
+    case "edit_file": return "editing " + shortPath(resolvePath(a.path || ""));
+    case "list_dir": return "listing " + shortPath(resolvePath(a.path || "."));
+    case "search": return "searching for " + JSON.stringify(a.pattern || "");
+    case "cd": return "cd → " + (a.path || "~");
+    default: return name;
+  }
+}
+
+async function agent(messages, t0) {
+  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+    activity = round === 0 ? "thinking" : "thinking (round " + (round + 1) + ")";
+    startLoader();
+    const apiStart = Date.now();
+    const res = await callAgent(messages);
+    stopLoader();
+    stats.apiMs += Date.now() - apiStart;
+
+    if (res.error) {
+      return "⚠ " + C.red + "API error: " + res.error + C.reset + "\n" +
+        C.dim + "(kept retrying for a while — models may be rate-limited. Try again shortly.)" + C.reset;
+    }
+    if (res.model) lastModel = res.model;
 
     const reply = res.reply || "";
-    const calls = parseToolCalls(reply);
+    const calls = allToolCalls(reply);
+
+    // save memories the model emitted
+    const memMatches = reply.match(/<memory>([\s\S]*?)<\/memory>/g);
+    if (memMatches) {
+      for (const mm of memMatches) {
+        const fact = mm.replace(/<\/?memory>/g, "").trim();
+        if (fact) remember(fact);
+      }
+    }
 
     if (!calls.length) {
-      const clean = reply.replace(/<tool>[\s\S]*?<\/tool>/g, "").trim();
-      return clean || "(empty reply)";
+      return reply.replace(/<memory>[\s\S]*?<\/memory>/g, "").trim() || "(empty reply)";
+    }
+
+    // print any narration text that came with the tool calls (the "plan")
+    const narration = stripToolTags(reply);
+    if (narration) {
+      console.log();
+      console.log(fmt(narration));
     }
 
     const results = [];
     for (const call of calls) {
       const tool = TOOLS[call.name];
+      const argStr = JSON.stringify(call.args || {}).slice(0, 90);
+      stats.toolCalls++;
       if (!tool) {
+        console.log(C.dim + "  ✗ " + call.name + C.reset + C.gray + " unknown tool" + C.reset);
         results.push("[" + call.name + "] unknown tool — available: " + Object.keys(TOOLS).join(", "));
         continue;
       }
-      console.log(C.dim + "  ⚙ " + call.name + " " +
-        JSON.stringify(call.args).slice(0, 120) + C.reset);
-      if (needsApproval(call.name, call.args)) {
-        const ok = await askApproval(call);
-        if (!ok) { results.push("[" + call.name + "] denied by user"); continue; }
+      if (agentMode === "plan" && PLAN_BLOCKED.has(call.name)) {
+        console.log(C.dim + "  ⊘ " + C.yellow + call.name + C.reset + C.gray + " blocked in plan mode" + C.reset);
+        results.push("[" + call.name + "] blocked — PLAN MODE is read-only. Investigate and present your plan instead.");
+        continue;
       }
-      try {
-        const out = await tool(call.args);
-        results.push("[" + call.name + "]\n" + String(out));
-      } catch (e) {
-        results.push("[" + call.name + "] error: " + e.message);
+      if (needsApproval(call.name)) {
+        const ok = await approve(call.name, call.args || {});
+        if (!ok) {
+          console.log(C.dim + "  ✗ " + call.name + " " + argStr + C.gray + " denied" + C.reset);
+          results.push("[" + call.name + "] denied by user");
+          continue;
+        }
       }
+      activity = toolLabel(call.name, call.args);
+      const t1 = Date.now();
+      const pending = "\n" + C.dim + "  ▸ " + C.cyan + call.name + C.dim + " " + argStr + C.reset;
+      process.stdout.write(pending);
+      let spinFrame = 0;
+      const spinId = setInterval(() => {
+        const s = ((Date.now() - t1) / 1000).toFixed(0);
+        process.stdout.write("\r\x1b[2K" + C.dim + "  " + C.yellow + SPIN[spinFrame++ % SPIN.length] + C.reset +
+          " " + C.cyan + call.name + C.dim + " " + argStr + C.gray + "  · " + s + "s" + C.reset);
+      }, 120);
+      let out, failed = false;
+      try { out = await tool(call.args || {}); }
+      catch (e) { out = "error: " + e.message; failed = true; }
+      clearInterval(spinId);
+      const secs = ((Date.now() - t1) / 1000).toFixed(1);
+      process.stdout.write("\r\x1b[2K");
+      console.log(
+        (failed ? C.red + "  ✗ " : C.green + "  ✓ ") + C.cyan + call.name + C.reset +
+        C.dim + " " + argStr + C.gray + "  (" + secs + "s)" + C.reset
+      );
+      results.push("[" + call.name + "]\n" + String(out));
     }
 
     messages.push({ role: "assistant", content: reply });
@@ -262,59 +708,407 @@ async function agent(messages, onModel) {
   return "⚠ " + C.yellow + "Stopped after " + MAX_TOOL_ROUNDS + " tool rounds." + C.reset;
 }
 
-// ---------- CLI ----------
-const args = process.argv.slice(2).filter((a) => a !== "--yes");
-const oneShot = args.join(" ").trim();
+// ---------- slash commands ----------
+const COMMANDS = [
+  { cmd: "/help", desc: "show all commands" },
+  { cmd: "/clear", desc: "clear conversation history" },
+  { cmd: "/exit", desc: "quit with session summary" },
+  { cmd: "/quit", desc: "quit with session summary" },
+  { cmd: "/build", desc: "switch to build mode (full tool access)" },
+  { cmd: "/plan", desc: "switch to plan mode (read-only)" },
+  { cmd: "/mode", desc: "show or set permission mode: /mode bypass" },
+  { cmd: "/models", desc: "pick which AI model powers jake" },
+  { cmd: "/model", desc: "set model directly: /model auto" },
+  { cmd: "/remember", desc: "save a fact: /remember i like tabs" },
+  { cmd: "/forget", desc: "clear saved memory" },
+  { cmd: "/memory", desc: "show what jake remembers" },
+  { cmd: "/cwd", desc: "show working directory" },
+  { cmd: "/cd", desc: "change directory: /cd ~/projects" },
+  { cmd: "/stats", desc: "session stats" },
+  { cmd: "/compact", desc: "trim history to save context" },
+  { cmd: "/context", desc: "show project context files jake sees" },
+  { cmd: "/version", desc: "version info" },
+];
 
-function fmt(text) {
-  return text
-    .replace(/```(\w*)\n?([\s\S]*?)```/g, (_, l, c) => "\n" + C.cyan + c.replace(/\n$/, "") + C.reset + "\n")
-    .replace(/\*\*([^*]+)\*\*/g, C.bold + "$1" + C.reset);
+async function modelPicker() {
+  let models = [];
+  try {
+    const r = await fetch(MODELS_URL, { signal: AbortSignal.timeout(10000) });
+    const j = await r.json();
+    models = j.models || [];
+  } catch {}
+  if (!models.length) models = ["auto"];
+  const items = ["auto (fallback chain)", ...models.map(shortModel)];
+  const full = [null, ...models];
+  return new Promise((resolve) => {
+    if (!isTTY()) { resolve(null); return; }
+    let sel = 0;
+    const rows = () => {
+      const r = ["  " + C.bold + C.white + "Select model" + C.reset, ""];
+      items.forEach((label, i) => {
+        const active = i === sel;
+        const ptr = active ? C.cyan + "●" + C.reset : C.dim + " " + C.reset;
+        const cur = (full[i] === selectedModel || (full[i] === null && !selectedModel)) ? C.green + " ← current" + C.reset : "";
+        r.push("  " + ptr + " " + (active ? C.white + C.bold : C.gray) + label + C.reset + cur);
+      });
+      r.push("");
+      r.push("  " + C.dim + "↑↓ select · enter confirm · esc cancel" + C.reset);
+      return r;
+    };
+    const H = rows().length + 2;
+    let drawn = false;
+    const draw = (final) => {
+      if (drawn) {
+        process.stdout.write("\x1b[" + H + "A");
+        for (let i = 0; i < H; i++) process.stdout.write("\x1b[2K\n");
+        process.stdout.write("\x1b[" + H + "A");
+      }
+      process.stdout.write("\n" + box(TOP, BOT, rows()) + "\n");
+      drawn = true;
+    };
+    process.stdout.write(C.hide);
+    process.stdin.setRawMode(true);
+    draw();
+    const finish = (idx) => {
+      process.stdin.removeListener("data", onData);
+      process.stdin.setRawMode(false);
+      process.stdout.write(C.show);
+      if (idx >= 0) {
+        selectedModel = full[idx];
+        saveConfig({ ...loadConfig(), model: selectedModel });
+        console.log(C.dim + "  model → " + C.cyan + (selectedModel || "auto") + C.reset);
+      }
+      resolve(idx >= 0 ? selectedModel : undefined);
+    };
+    const onData = (chunk) => {
+      const s = chunk.toString();
+      if (s === "\x1b") return finish(-1);
+      if (s.includes("\x1b[B") || s === "j") sel = (sel + 1) % items.length;
+      else if (s.includes("\x1b[A") || s === "k") sel = (sel + items.length - 1) % items.length;
+      else if (s === "\r" || s === "\n") return finish(sel);
+      else return;
+      draw();
+    };
+    process.stdin.on("data", onData);
+  });
 }
 
+function showHelp() {
+  console.log();
+  const rows = COMMANDS.map((c) =>
+    "  " + C.cyan + c.cmd.padEnd(12) + C.reset + C.dim + c.desc + C.reset
+  );
+  console.log(box(TOP, BOT, [
+    "  " + C.bold + C.white + "jake commands" + C.reset,
+    "",
+    ...rows,
+    "",
+    "  " + C.dim + "type / then keep typing to filter · tab completes · ↑↓ to navigate" + C.reset,
+  ]));
+  console.log();
+}
+
+async function handleCommand(input, history) {
+  const [cmd, ...rest] = input.split(/\s+/);
+  const arg = rest.join(" ");
+  switch (cmd) {
+    case "/help": showHelp(); return true;
+    case "/clear": history.length = 0; console.log(C.dim + "  history cleared" + C.reset); return true;
+    case "/exit": case "/quit": return false;
+    case "/build": agentMode = "build"; console.log(C.dim + "  mode → " + C.green + "build" + C.reset + C.dim + " (full tool access)" + C.reset); return true;
+    case "/plan": agentMode = "plan"; console.log(C.dim + "  mode → " + C.yellow + "plan" + C.reset + C.dim + " (read-only — jake investigates and plans)" + C.reset); return true;
+    case "/mode":
+      if (arg === "bypass" || arg === "default") {
+        mode = arg;
+        console.log(C.dim + "  permissions → " + C.yellow + mode + C.reset);
+      } else {
+        console.log(C.dim + "  permission mode: " + C.yellow + mode + C.reset + C.dim + " — /mode bypass or /mode default" + C.reset);
+      }
+      return true;
+    case "/models": await modelPicker(); return true;
+    case "/model":
+      if (arg === "auto" || !arg) selectedModel = null;
+      else selectedModel = arg;
+      saveConfig({ ...loadConfig(), model: selectedModel });
+      console.log(C.dim + "  model → " + C.cyan + (selectedModel || "auto") + C.reset);
+      return true;
+    case "/remember":
+      if (arg && remember(arg)) console.log(C.green + "  ✓ remembered: " + C.reset + arg);
+      else console.log(C.dim + "  (nothing new to remember)" + C.reset);
+      return true;
+    case "/forget":
+      try { fs.writeFileSync(MEMORY_FILE, ""); console.log(C.dim + "  memory cleared" + C.reset); } catch {}
+      return true;
+    case "/memory": {
+      const m = memoryText();
+      console.log(m ? "\n" + C.dim + m + C.reset + "\n" : C.dim + "  (nothing remembered yet — jake saves facts automatically)" + C.reset);
+      return true;
+    }
+    case "/cwd": console.log(C.dim + "  " + cwd + C.reset); return true;
+    case "/cd": {
+      const target = arg || os.homedir();
+      try {
+        const full = path.resolve(cwd, target.replace(/^~/, os.homedir()));
+        if (!fs.statSync(full).isDirectory()) throw new Error("not a directory");
+        cwd = full; process.chdir(full);
+        console.log(C.dim + "  cwd → " + cwd + C.reset);
+      } catch (e) { console.log(C.red + "  " + e.message + C.reset); }
+      return true;
+    }
+    case "/stats": {
+      const mins = ((Date.now() - stats.startedAt) / 60000).toFixed(1);
+      console.log(C.dim + "  api calls: " + stats.apiCalls + " · retries: " + stats.retries +
+        " · tool calls: " + stats.toolCalls + " · api time: " + (stats.apiMs / 1000).toFixed(1) +
+        "s · wall: " + mins + "m · model: " + (lastModel || selectedModel || "auto") + C.reset);
+      return true;
+    }
+    case "/compact": {
+      // keep system-ish context: drop oldest pairs, keep last 20 messages
+      while (history.length > 20) history.splice(0, 2);
+      console.log(C.dim + "  history compacted to " + history.length + " messages" + C.reset);
+      return true;
+    }
+    case "/context": {
+      const p = projectContext();
+      console.log(p ? "\n" + C.dim + p.slice(0, 3000) + C.reset + "\n" : C.dim + "  (no JAKE.md / AGENTS.md / CLAUDE.md / README.md in cwd)" + C.reset);
+      return true;
+    }
+    case "/version": console.log(C.dim + "  jake v" + VERSION + " · backend jake-ai-bubble worker" + C.reset); return true;
+    default:
+      console.log(C.red + "  unknown command: " + cmd + " — try /help" + C.reset);
+      return true;
+  }
+}
+
+// ---------- fancy line input (raw mode, history, / autocomplete) ----------
+function askLine(prompt) {
+  if (!isTTY()) {
+    return new Promise((resolve) => {
+      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+      rl.question(prompt, (ans) => { rl.close(); resolve(ans); });
+    });
+  }
+  return new Promise((resolve) => {
+    let buf = "", pos = 0;
+    const hist = [];
+    let histIdx = -1;
+    let selIdx = 0;
+    let drawnLines = 0;
+    let esc = "";
+
+    const popupItems = () => {
+      if (!buf.startsWith("/")) return [];
+      const token = buf.split(/\s+/)[0];
+      if (buf.includes(" ")) return [];
+      return COMMANDS.filter((c) => c.cmd.startsWith(token));
+    };
+
+    const renderLine = () => {
+      const items = popupItems();
+      if (items.length) selIdx = Math.min(selIdx, items.length - 1);
+      const rows = [];
+      if (items.length) {
+        rows.push(C.dim + "  commands" + C.reset);
+        for (const it of items.slice(0, 9)) {
+          const active = items.indexOf(it) === selIdx;
+          rows.push("  " + (active ? C.cyan + "❯" + C.reset : C.dim + " " + C.reset) +
+            (active ? C.white + C.bold : C.gray) + it.cmd.padEnd(12) + C.reset + C.dim + it.desc + C.reset);
+        }
+        rows.push("");
+      }
+      // prompt + buffer with cursor
+      const before = buf.slice(0, pos);
+      const after = buf.slice(pos);
+      const line = prompt + C.white + before + C.reset + C.cyan + "▏" + C.reset + C.white + after + C.reset;
+      rows.push(line);
+      rows.push("");
+      return { text: rows.join("\n") + "\n", lines: rows.length + 1, items };
+    };
+
+    const draw = () => {
+      const { text, lines } = renderLine();
+      if (drawnLines) {
+        process.stdout.write("\x1b[" + drawnLines + "A");
+        for (let i = 0; i < drawnLines; i++) process.stdout.write("\x1b[2K\n");
+        process.stdout.write("\x1b[" + drawnLines + "A");
+      }
+      process.stdout.write(text);
+      drawnLines = lines;
+    };
+
+    const cleanup = () => {
+      if (drawnLines) {
+        process.stdout.write("\x1b[" + drawnLines + "A");
+        for (let i = 0; i < drawnLines; i++) process.stdout.write("\x1b[2K\n");
+        process.stdout.write("\x1b[" + drawnLines + "A");
+        drawnLines = 0;
+      }
+      process.stdout.write("\n");
+    };
+
+    process.stdout.write(C.hide);
+    process.stdin.setRawMode(true);
+    draw();
+
+    const finish = (val) => {
+      process.stdin.removeListener("data", onData);
+      process.stdin.setRawMode(false);
+      process.stdout.write(C.show);
+      cleanup();
+      if (val.trim()) hist.push(val);
+      resolve(val);
+    };
+
+    // tokenize a chunk into keys: escape sequences, control chars, printable runs
+    function tokenize(s) {
+      const tokens = [];
+      let i = 0;
+      while (i < s.length) {
+        if (s[i] === "\x1b") {
+          const m = s.slice(i).match(/^\x1b(?:\[[0-9;]*[A-Za-z~]|.)/);
+          if (m) { tokens.push(m[0]); i += m[0].length; continue; }
+          tokens.push("\x1b"); i++; continue;
+        }
+        const ch = s[i];
+        if (ch === "\r" || ch === "\n" || ch === "\t" || ch === "\x7f" || ch === "\b" || ch === "\x03" || ch === "\x04") {
+          tokens.push(ch); i++; continue;
+        }
+        // printable run
+        let j = i;
+        while (j < s.length && !/[\x00-\x1f\x7f]/.test(s[j]) && s[j] !== "\x1b") j++;
+        tokens.push(s.slice(i, j)); i = j;
+      }
+      return tokens;
+    }
+
+    const onData = (chunk) => {
+      let s = chunk.toString();
+      if (esc) { s = esc + s; esc = ""; }
+      if (/\x1b\[[0-9;]*$/.test(s) || s === "\x1b") { esc = s; return; } // partial escape seq
+      for (const tok of tokenize(s)) handleKey(tok);
+    };
+
+    const handleKey = (s) => {
+      const items = popupItems();
+      const popupOpen = items.length > 0;
+
+      // escape sequences
+      if (s === "\x1b[A") { // up
+        if (popupOpen) { selIdx = (selIdx + items.length - 1) % items.length; }
+        else if (histIdx < hist.length - 1) {
+          histIdx++;
+          buf = hist[hist.length - 1 - histIdx] || "";
+          pos = buf.length; selIdx = 0;
+        }
+        draw(); return;
+      }
+      if (s === "\x1b[B") { // down
+        if (popupOpen) { selIdx = (selIdx + 1) % items.length; }
+        else if (histIdx > 0) {
+          histIdx--;
+          buf = hist[hist.length - 1 - histIdx] || "";
+          pos = buf.length; selIdx = 0;
+        } else if (histIdx === 0) { histIdx = -1; buf = ""; pos = 0; selIdx = 0; }
+        draw(); return;
+      }
+      if (s === "\x1b[C") { pos = Math.min(buf.length, pos + 1); draw(); return; }
+      if (s === "\x1b[D") { pos = Math.max(0, pos - 1); draw(); return; }
+      if (s === "\x1b[H" || s === "\x1b[1~" || s === "\x1b[7~") { pos = 0; draw(); return; }
+      if (s === "\x1b[F" || s === "\x1b[4~" || s === "\x1b[8~") { pos = buf.length; draw(); return; }
+      if (s === "\x1b") { selIdx = 0; draw(); return; } // esc closes popup visually
+
+      if (s === "\t") { // tab completes selected command
+        if (popupOpen) {
+          const it = items[selIdx];
+          buf = it.cmd + " ";
+          pos = buf.length; selIdx = 0;
+          draw(); return;
+        }
+        return;
+      }
+      if (s === "\r" || s === "\n") { histIdx = -1; selIdx = 0; finish(buf); return; }
+      if (s === "\x7f" || s === "\b") {
+        if (pos > 0) { buf = buf.slice(0, pos - 1) + buf.slice(pos); pos--; selIdx = 0; }
+        draw(); return;
+      }
+      if (s === "\x03") { finish(""); return; } // ctrl+c → empty (treated as continue)
+      if (s === "\x04") { finish("/exit"); return; } // ctrl+d → exit
+      // printable run (tokenizer already split control chars out)
+      if (s && !/^[\x00-\x1f\x7f]/.test(s)) {
+        buf = buf.slice(0, pos) + s + buf.slice(pos);
+        pos += [...s].length;
+        selIdx = 0;
+        draw();
+      }
+    };
+    process.stdin.on("data", onData);
+  });
+}
+
+// ---------- IO / main loop ----------
 async function runTurn(messages, input) {
   messages.push({ role: "user", content: input });
-  process.stdout.write(C.dim + "  jake is thinking…" + C.reset);
   const t0 = Date.now();
-  const reply = await agent(messages);
-  process.stdout.write("\r" + " ".repeat(40) + "\r");
-  console.log(C.green + C.bold + "jake" + C.reset + C.dim + " (" + ((Date.now() - t0) / 1000).toFixed(1) + "s)" + C.reset);
+  const reply = await agent(messages, t0);
+  const secs = ((Date.now() - t0) / 1000).toFixed(1);
+  console.log();
+  console.log(C.gray + "  jake" + C.reset + C.dim + " · " + secs + "s · " + (lastModel ? shortModel(lastModel) : "auto") + C.reset);
   console.log(fmt(reply));
   console.log();
+  statusBar();
   return reply;
 }
 
-if (oneShot) {
+function summary() {
+  const mins = ((Date.now() - stats.startedAt) / 60000).toFixed(1);
+  const rows = [
+    "  " + C.bold + C.white + "Session Summary" + C.reset,
+    "",
+    "  Tool calls:   " + stats.toolCalls,
+    "  API calls:    " + stats.apiCalls + C.dim + " (" + stats.retries + " retries)" + C.reset,
+    "  API time:     " + (stats.apiMs / 1000).toFixed(1) + "s",
+    "  Wall time:    " + mins + "m",
+    "  Model:        " + C.cyan + (lastModel || selectedModel || "auto") + C.reset,
+    "  Mode:         " + C.yellow + agentMode + C.reset + C.dim + "/" + mode + C.reset,
+    "",
+    "  " + C.dim + "to resume later just run: jake" + C.reset,
+  ];
+  console.log();
+  console.log(box(TOP, BOT, rows));
+  console.log();
+}
+
+async function oneShot(input) {
+  banner();
   const messages = [];
-  const reply = await runTurn(messages, oneShot);
+  const reply = await runTurn(messages, input);
   process.exit(reply.includes("API error") ? 1 : 0);
 }
 
-const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-const history = [];
-
-console.log(
-  C.green + C.bold + "⚡ jake" + C.reset + C.dim +
-  " — terminal AI  |  /help for commands  |  ctrl+c to quit" + C.reset +
-  "\n" + C.dim + "cwd: " + cwd + "  |  api: " + API + C.reset + "\n"
-);
-
-function prompt() {
-  rl.question(C.green + "❯ " + C.reset, async (line) => {
+async function repl() {
+  banner();
+  const history = [];
+  const prompt = C.green + C.bold + "❭ " + C.reset;
+  for (;;) {
+    const line = await askLine(prompt);
     const input = line.trim();
-    if (!input) return prompt();
-    if (input === "/exit" || input === "/quit") { rl.close(); return; }
-    if (input === "/clear") { history.length = 0; console.log(C.dim + "  history cleared" + C.reset); return prompt(); }
-    if (input === "/help") {
-      console.log(C.dim + "  /clear — clear history   /exit — quit   --yes flag auto-approves actions" + C.reset + "\n");
-      return prompt();
+    if (!input) continue;
+    if (input.startsWith("/")) {
+      const cont = await handleCommand(input, history);
+      if (!cont) { summary(); break; }
+      continue;
     }
-    try {
-      await runTurn(history, input);
-    } catch (e) {
-      console.log(C.red + "error: " + e.message + C.reset);
-    }
-    prompt();
-  });
+    try { await runTurn(history, input); }
+    catch (e) { console.log(C.red + "error: " + e.message + C.reset); }
+  }
+  process.stdin.pause();
 }
-prompt();
+
+const args = process.argv.slice(2).filter((a) => a !== "--yes");
+const oneShotInput = args.join(" ").trim();
+
+if (oneShotInput) {
+  oneShot(oneShotInput).catch((e) => { console.error(e); process.exit(1); });
+} else {
+  repl().then(() => process.exit(0)).catch((e) => { console.error(e); process.exit(1); });
+}
