@@ -811,10 +811,11 @@ function showHelp() {
 async function handleCommand(input, history) {
   const [cmd, ...rest] = input.split(/\s+/);
   const arg = rest.join(" ");
-  switch (cmd) {
+  const lower = cmd.toLowerCase();
+  switch (lower) {
     case "/help": showHelp(); return true;
     case "/clear": history.length = 0; console.log(C.dim + "  history cleared" + C.reset); return true;
-    case "/exit": case "/quit": return false;
+    case "/exit": case "/quit": case "/q": return false;
     case "/build": agentMode = "build"; console.log(C.dim + "  mode → " + C.green + "build" + C.reset + C.dim + " (full tool access)" + C.reset); return true;
     case "/plan": agentMode = "plan"; console.log(C.dim + "  mode → " + C.yellow + "plan" + C.reset + C.dim + " (read-only — jake investigates and plans)" + C.reset); return true;
     case "/mode":
@@ -1094,7 +1095,9 @@ async function repl() {
     const input = line.trim();
     if (!input) continue;
     if (input.startsWith("/")) {
-      const cont = await handleCommand(input, history);
+      let cont = true;
+      try { cont = await handleCommand(input, history); }
+      catch (e) { console.log(C.red + "command error: " + e.message + C.reset); }
       if (!cont) { summary(); break; }
       continue;
     }
