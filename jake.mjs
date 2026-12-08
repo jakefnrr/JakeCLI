@@ -1569,6 +1569,52 @@ function editorKey(st, s, cbs) {
   }
 }
 
+// bracketed paste: insert text literally — newlines become spaces, nothing submits
+function insertLiteral(st, text) {
+  const clean = text.replace(/\r\n?|\n/g, " ").replace(/\t/g, " ").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+  if (!clean) return;
+  st.buf = st.buf.slice(0, st.pos) + clean + st.buf.slice(st.pos);
+  st.pos += clean.length;
+  st.selIdx = 0;
+}
+
+// shared stdin handler for the input box — understands bracketed paste
+// (\x1b[200~ … \x1b[201~), which may span multiple chunks
+function editorOnData(st, chunk, cbs) {
+  let s = chunk.toString();
+  if (st.esc) { s = st.esc + s; st.esc = ""; }
+  if (/\x1b\[[0-9;?]*$/.test(s) || s === "\x1b") { st.esc = s; return; }
+  const segs = [];
+  let cur = "", i = 0;
+  if (st.pasting) {
+    const end = s.indexOf("\x1b[201~");
+    if (end === -1) { insertLiteral(st, s); cbs.change(); return; }
+    segs.push({ t: "p", x: s.slice(0, end) });
+    st.pasting = false;
+    i = end + 6;
+  }
+  for (; i < s.length; i++) {
+    if (s.startsWith("\x1b[200~", i)) {
+      const end = s.indexOf("\x1b[201~", i + 6);
+      if (end === -1) {
+        if (cur) { segs.push({ t: "k", x: cur }); cur = ""; }
+        segs.push({ t: "p", x: s.slice(i + 6) });
+        st.pasting = true;
+        break;
+      }
+      if (cur) { segs.push({ t: "k", x: cur }); cur = ""; }
+      segs.push({ t: "p", x: s.slice(i + 6, end) });
+      i = end + 5;
+    } else cur += s[i];
+  }
+  if (cur) segs.push({ t: "k", x: cur });
+  for (const g of segs) {
+    if (g.t === "p") insertLiteral(st, g.x);
+    else for (const tok of tokenize(g.x)) editorKey(st, tok, cbs);
+  }
+  cbs.change();
+}
+
 // ---------- work dock: live loader + typeable input box while jake works ----------
 // Enter queues the message for after the current task; unsubmitted text is
 // preserved and handed back to the prompt when the work finishes.
@@ -1607,30 +1653,33 @@ function startDock() {
     prevHook: resizeHook,
   };
   dock = d;
-  process.stdout.write(C.hide);
+  process.stdout.write(C.hide + "\x1b[?2004h"); // bracketed paste on
   process.stdin.setRawMode(true);
   resizeHook = () => paint(d, false);
   d.onData = (chunk) => {
     if (d.suspended || queueSuspended) return;
-    let s = chunk.toString();
-    if (d.st.esc) { s = d.st.esc + s; d.st.esc = ""; }
-    if (/\x1b\[[0-9;?]*$/.test(s) || s === "\x1b") { d.st.esc = s; return; }
-    for (const tok of tokenize(s)) {
-      editorKey(d.st, tok, {
-        submit: (v) => {
-          const t = v.trim();
-          d.st.buf = ""; d.st.pos = 0; d.st.histIdx = -1; d.st.selIdx = 0;
-          if (t) {
-            inputHistory.push(t);
-            if (interruptAgent(t)) emit(C.dim + "  ✎ you: " + t + C.reset);
-            else inputQueue.push(t);
-          }
-          paint(d, false);
-        },
-        cancel: () => { d.st.buf = ""; d.st.pos = 0; d.st.selIdx = 0; paint(d, false); },
-        change: () => paint(d, false),
-      });
-    }
+    editorOnData(d.st, chunk, {
+      submit: (v) => {
+        const t = v.trim();
+        d.st.buf = ""; d.st.pos = 0; d.st.histIdx = -1; d.st.selIdx = 0;
+        if (/^\/(exit|quit|q)(\s|$)/i.test(t)) {
+          // quit works mid-task too — same confirm, then out
+          confirmQuit().then((yes) => {
+            if (yes) { stopDock(); summary(); process.exit(0); }
+            else paint(d, false);
+          });
+          return;
+        }
+        if (t) {
+          inputHistory.push(t);
+          if (interruptAgent(t)) emit(C.dim + "  ✎ you: " + t + C.reset);
+          else inputQueue.push(t);
+        }
+        paint(d, false);
+      },
+      cancel: () => { d.st.buf = ""; d.st.pos = 0; d.st.selIdx = 0; paint(d, false); },
+      change: () => paint(d, false),
+    });
   };
   process.stdin.on("data", d.onData);
   d.interval = setInterval(() => paint(d, true), 140);
@@ -1644,7 +1693,7 @@ function stopDock() {
   clearInterval(d.interval);
   process.stdin.removeListener("data", d.onData);
   process.stdin.setRawMode(false);
-  process.stdout.write(C.show);
+  process.stdout.write(C.show + "\x1b[?2004l"); // bracketed paste off
   resizeHook = d.prevHook || null;
   clearDockArea(d);
   return d.st.buf; // unsubmitted text → preserved for the next prompt
@@ -1720,7 +1769,7 @@ function askLine() {
       process.stdout.write("\r");
     };
 
-    process.stdout.write(C.hide);
+    process.stdout.write(C.hide + "\x1b[?2004h"); // bracketed paste on
     process.stdin.setRawMode(true);
     const prevHook = resizeHook;
     resizeHook = draw;
@@ -1732,7 +1781,7 @@ function askLine() {
       process.stdin.removeListener("data", onData);
       process.stdin.setRawMode(false);
       resizeHook = prevHook || null;
-      process.stdout.write(C.show);
+      process.stdout.write(C.show + "\x1b[?2004l");
       cleanup();
       if (val.trim()) inputHistory.push(val);
       console.log(C.green + C.bold + "❭ " + C.reset + val);
@@ -1740,12 +1789,7 @@ function askLine() {
     };
 
     const onData = (chunk) => {
-      let s = chunk.toString();
-      if (st.esc) { s = st.esc + s; st.esc = ""; }
-      if (/\x1b\[[0-9;?]*$/.test(s) || s === "\x1b") { st.esc = s; return; }
-      for (const tok of tokenize(s)) {
-        editorKey(st, tok, { submit: finish, cancel: () => finish(""), change: draw });
-      }
+      editorOnData(st, chunk, { submit: finish, cancel: () => finish(""), change: draw });
     };
     process.stdin.on("data", onData);
   });
