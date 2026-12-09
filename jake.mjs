@@ -14,7 +14,7 @@ const execAsync = promisify(exec);
 const API = (process.env.JAKE_API || "https://jake-ai-bubble.jake-d-scalzo.workers.dev").replace(/\/+$/, "");
 const AGENT_URL = API + "/api/agent";
 const MODELS_URL = API + "/api/models";
-const VERSION = "2.1.0";
+const VERSION = "2.2.0";
 
 // ---------- layout: full terminal width, live-resize ----------
 let W = 80;
@@ -38,6 +38,18 @@ const AUTO_YES = process.argv.includes("--yes") || process.env.JAKE_YES === "1";
 const MAX_TOOL_ROUNDS = 25;
 const MAX_RETRIES = 10;
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", ".wrangler", "__pycache__", ".cache"]);
+
+// ---------- coding model roster ----------
+// Only models that write good code. Mirrors AGENT_MODELS in the
+// jake-ai-bubble worker — keep the two lists in sync.
+const CODING_MODELS = [
+  "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+  "@cf/qwen/qwen2.5-coder-32b-instruct",
+  "@cf/openai/gpt-oss-120b",
+  "@cf/meta/llama-4-scout-17b-16e-instruct",
+];
+const DEFAULT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+const isCodingModel = (m) => CODING_MODELS.includes(m);
 
 // permission mode: "default" asks, "bypass" auto-approves everything
 // agent mode: "build" (full access) or "plan" (read-only investigation)
@@ -163,9 +175,11 @@ function saveConfig(cfg) {
   try { fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2)); } catch {}
 }
 const savedCfg = loadConfig();
-// explicit /model pick wins; otherwise reuse the model that answered last time
-if (savedCfg.model !== undefined) selectedModel = savedCfg.model;
-else if (savedCfg.lastModel) selectedModel = savedCfg.lastModel;
+// explicit /model pick wins — but only coding models are allowed. "auto"
+// (null) stays auto; stale picks of weak models migrate to a good one.
+const goodModel = (m) => (isCodingModel(m) ? m : null);
+if (savedCfg.model === null) selectedModel = null; // user explicitly chose auto
+else selectedModel = goodModel(savedCfg.model) || goodModel(savedCfg.lastModel) || DEFAULT_MODEL;
 setTheme(savedCfg.theme && THEMES[savedCfg.theme] ? savedCfg.theme : "phosphor");
 
 function memoryText() {
@@ -874,6 +888,12 @@ TOOLS — emit one per line in EXACTLY this format:
 HOW TO WORK:
 - Do EXACTLY what the user asks — nothing more, nothing less. For "list files" just list them; don't read or modify anything else. Never create/edit files or run commands the task doesn't require.
 - Non-trivial tasks: state a short plan (1-4 lines, e.g. "1. make index.html  2. add game.js  3. add style.css"), then execute it step by step.
+- CODE QUALITY — your work is judged on whether the code actually runs:
+  - Before editing an existing file, read_file it first — never edit blind. For new files in a project, check package.json / config / neighboring files and match the existing stack and style.
+  - write_file content must be COMPLETE and runnable — no placeholders, no "// rest of code", no TODO stubs unless the user asked for them.
+  - Prefer edit_file for small changes; write_file for new files or large rewrites.
+  - After writing or changing code, VERIFY: run the build, tests, linter, or the program itself with run_command. If it fails, read the error and fix it before saying you're done. Never claim success you haven't checked.
+  - Write modern, idiomatic code for the language — no deprecated APIs, no dead code, handle errors at the right boundaries.
 - For simple questions use the FEWEST tool calls possible — often just one.
 - QUESTIONS ABOUT THIS PROJECT/CODE — never answer from memory or guessing. First do 1-3 quick read-only calls (list_dir to see the layout, read_file on the relevant file, search for the thing asked about), THEN answer based on what you actually saw. Cite the file/line when it helps. If it's a general knowledge question unrelated to the code, just answer directly — no tools needed.
 - Chain tools across rounds: gather → act → verify (run builds/tests or re-read your changes).
@@ -1118,7 +1138,7 @@ const COMMANDS = [
 function modelInfo(id) {
   const s = id || "";
   const T = (strength, best, pros, cons) => ({ strength, best, pros, cons });
-  if (!id) return T(0, "whatever model is healthiest right now — zero config",
+  if (!id) return T(0, "whatever coding model is healthiest right now — zero config",
     ["always picks a working model — resilient to rate limits", "no setup, just works"],
     ["the model can change between replies", "no control over which brain answers"]);
   if (s.includes("llama-3.3-70b")) return T(9, "all-purpose coding help, explanations, big tasks",
@@ -1176,9 +1196,9 @@ async function modelPicker() {
   try {
     const r = await fetch(MODELS_URL, { signal: AbortSignal.timeout(10000) });
     const j = await r.json();
-    models = j.models || [];
+    models = (j.models || []).filter(isCodingModel);
   } catch {}
-  if (!models.length) models = [];
+  if (!models.length) models = CODING_MODELS; // older worker — use the local roster
   const labels = ["auto (adaptive fallback)", ...models]; // exact model ids
   const full = [null, ...models];
   return new Promise((resolve) => {
@@ -1324,6 +1344,11 @@ async function handleCommand(input, history) {
     case "/model":
       if (!arg) { await modelPicker(); return true; }
       if (arg === "auto") selectedModel = null;
+      else if (!isCodingModel(arg)) {
+        console.log(C.red + "  not a coding model: " + arg + C.reset + C.dim +
+          " — pick one of: " + CODING_MODELS.join(", ") + " (or /models)" + C.reset);
+        return true;
+      }
       else selectedModel = arg;
       saveConfig({ ...loadConfig(), model: selectedModel });
       console.log(C.dim + "  model → " + C.cyan + (selectedModel || "auto") + C.reset);
